@@ -11,6 +11,14 @@ import (
 type Config struct {
 	KafkaBrokers []string // List of Kafka broker addresses
 	KafkaClientID string   // Kafka client ID
+	// KafkaConsumerGroup is the consumer group this server joins. It is a
+	// separate identity from KafkaClientID: the client ID only labels the
+	// connection, while the group ID decides whose progress this server shares
+	// and which partitions it is assigned. They used to be the same value, so
+	// two deployments left on the defaults silently joined one group and split
+	// the partitions between them, each seeing half the messages. Defaults to
+	// KafkaClientID so existing deployments keep their current group.
+	KafkaConsumerGroup string
 	MCPTransport string   // MCP transport method ("stdio" or "http")
 
 	// SASL Configuration
@@ -57,6 +65,13 @@ type Config struct {
 func LoadConfig() Config {
 	brokers := getEnv("KAFKA_BROKERS", "localhost:9092")
 	clientID := getEnv("KAFKA_CLIENT_ID", "kafka-mcp-server")
+	// Falls back to the client ID, which is the group these deployments have
+	// always joined, so setting nothing changes nothing.
+	consumerGroup := getEnv("KAFKA_CONSUMER_GROUP", clientID)
+	if consumerGroup == "" {
+		// Set-but-blank means "not configured", not "join the group named ''".
+		consumerGroup = clientID
+	}
 	mcpTransport := getEnv("MCP_TRANSPORT", "stdio")
 
 	// SASL Env Vars
@@ -115,6 +130,7 @@ func LoadConfig() Config {
 	return Config{
 		KafkaBrokers: strings.Split(brokers, ","),
 		KafkaClientID: clientID,
+		KafkaConsumerGroup: consumerGroup,
 		MCPTransport: mcpTransport,
 
 		SASLMechanism: saslMechanism,

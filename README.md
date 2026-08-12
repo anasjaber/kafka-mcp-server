@@ -365,7 +365,8 @@ The server can be configured using the following environment variables:
 | Variable | Description | Default |
 | :------- | :---------- | :------ |
 | `KAFKA_BROKERS` | Comma-separated list of Kafka broker addresses | `localhost:9092` |
-| `KAFKA_CLIENT_ID` | Kafka client ID used for connections | `kafka-mcp-server` |
+| `KAFKA_CLIENT_ID` | Kafka client ID: a label attached to this server's connections, used by brokers for logging, metrics and quotas | `kafka-mcp-server` |
+| `KAFKA_CONSUMER_GROUP` | Consumer group this server joins. Decides whose consumption progress the server shares and which partitions it is assigned | value of `KAFKA_CLIENT_ID` |
 | `MCP_TRANSPORT` | MCP transport method (stdio/http) | `stdio` |
 | `KAFKA_SASL_MECHANISM` | SASL mechanism: `plain`, `scram-sha-256`, `scram-sha-512`, or `""` (disabled) | `""` |
 | `KAFKA_SASL_USER` | Username for SASL authentication | `""` |
@@ -373,6 +374,15 @@ The server can be configured using the following environment variables:
 | `KAFKA_TLS_ENABLE` | Enable TLS for Kafka connection (`true` or `false`) | `false` |
 | `KAFKA_TLS_INSECURE_SKIP_VERIFY` | Skip TLS certificate verification (`true` or `false`) | `false` |
 | `KAFKA_AUTO_COMMIT` | Commit consumed offsets automatically at poll time (`true` or `false`). Leave `false` for at-least-once delivery, where the caller commits with the `commit_offsets` tool after processing | `false` |
+
+### Client ID vs consumer group
+
+These are two different identities and only one of them affects delivery:
+
+- `KAFKA_CLIENT_ID` labels the connection. Brokers use it for logging, metrics and quotas; it has no effect on which messages you receive.
+- `KAFKA_CONSUMER_GROUP` is the group whose committed offsets this server reads and advances. Members of one group **split** the partitions of a topic between them.
+
+They were previously a single setting, so two deployments that both kept the default client ID joined the same group and each received only part of the traffic. Set `KAFKA_CONSUMER_GROUP` explicitly per deployment: use the **same** value when you deliberately want to share progress across replicas, and **different** values when each deployment must see every message. Leaving it unset keeps the previous behaviour, so existing deployments do not change groups on upgrade.
 
 ### At-least-once delivery
 

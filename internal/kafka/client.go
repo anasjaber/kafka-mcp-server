@@ -131,6 +131,17 @@ type Client struct {
 	kgoClient *kgo.Client
 }
 
+// consumerGroup returns the group this client joins, falling back to the client
+// ID when no group is configured. LoadConfig applies the same fallback, but a
+// Config built in code (tests, embedders) would otherwise carry an empty group
+// and silently join the "" group.
+func consumerGroup(cfg config.Config) string {
+	if cfg.KafkaConsumerGroup != "" {
+		return cfg.KafkaConsumerGroup
+	}
+	return cfg.KafkaClientID
+}
+
 // NewClient creates and initializes a new Kafka client based on the provided configuration.
 func NewClient(cfg config.Config) (*Client, error) {
 	opts := []kgo.Opt{
@@ -138,9 +149,10 @@ func NewClient(cfg config.Config) (*Client, error) {
 		kgo.ClientID(cfg.KafkaClientID),
 		// Corrected BasicLogger usage: write to os.Stderr
 		kgo.WithLogger(kgo.BasicLogger(os.Stderr, kgo.LogLevelInfo, nil)),
-		// Add consumer group if specified (needed for ConsumeMessages)
-		// TODO: Make group ID configurable? For now, use client ID.
-		kgo.ConsumerGroup(cfg.KafkaClientID),
+		// The group is a separate identity from the client ID (see
+		// config.Config.KafkaConsumerGroup); it falls back to the client ID when
+		// KAFKA_CONSUMER_GROUP is unset.
+		kgo.ConsumerGroup(consumerGroup(cfg)),
 		kgo.ConsumeTopics(), // Initialize with empty topics, will be added in ConsumeMessages
 	}
 

@@ -285,3 +285,53 @@ func TestLoadConfig_HTTPPortInvalid(t *testing.T) {
 		t.Errorf("Expected HTTPPort to fallback to 8080, got %d", cfg.HTTPPort)
 	}
 }
+
+// TestLoadConfig_ConsumerGroupDefaultsToClientID pins the backwards-compatible
+// fallback. The group ID used to BE the client ID, so a deployment that sets
+// only KAFKA_CLIENT_ID must keep joining exactly the same group it always has.
+func TestLoadConfig_ConsumerGroupDefaultsToClientID(t *testing.T) {
+	os.Clearenv()
+	_ = os.Setenv("KAFKA_CLIENT_ID", "my-client")
+	defer os.Clearenv()
+
+	cfg := LoadConfig()
+
+	if cfg.KafkaConsumerGroup != "my-client" {
+		t.Errorf("Expected consumer group to fall back to the client ID \"my-client\", got %q", cfg.KafkaConsumerGroup)
+	}
+}
+
+// TestLoadConfig_ConsumerGroupSeparateFromClientID covers the reason the
+// setting exists: with one knob feeding both, two deployments left on the
+// default client ID silently joined one group and split the partitions, each
+// seeing only half the messages.
+func TestLoadConfig_ConsumerGroupSeparateFromClientID(t *testing.T) {
+	os.Clearenv()
+	_ = os.Setenv("KAFKA_CLIENT_ID", "my-client")
+	_ = os.Setenv("KAFKA_CONSUMER_GROUP", "my-group")
+	defer os.Clearenv()
+
+	cfg := LoadConfig()
+
+	if cfg.KafkaConsumerGroup != "my-group" {
+		t.Errorf("Expected consumer group \"my-group\", got %q", cfg.KafkaConsumerGroup)
+	}
+	if cfg.KafkaClientID != "my-client" {
+		t.Errorf("Expected client ID \"my-client\", got %q", cfg.KafkaClientID)
+	}
+}
+
+// TestLoadConfig_ConsumerGroupBlank guards the empty-string case: an env var
+// that is set but blank is "not configured", not "join the group named \"\"".
+func TestLoadConfig_ConsumerGroupBlank(t *testing.T) {
+	os.Clearenv()
+	_ = os.Setenv("KAFKA_CLIENT_ID", "my-client")
+	_ = os.Setenv("KAFKA_CONSUMER_GROUP", "")
+	defer os.Clearenv()
+
+	cfg := LoadConfig()
+
+	if cfg.KafkaConsumerGroup != "my-client" {
+		t.Errorf("Expected a blank consumer group to fall back to the client ID, got %q", cfg.KafkaConsumerGroup)
+	}
+}
