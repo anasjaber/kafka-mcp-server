@@ -187,3 +187,48 @@ func TestParseCommitOffsets_MalformedInput(t *testing.T) {
 		})
 	}
 }
+
+// TestParseCommitOffsets_RejectsInexactOffsets covers offsets big enough that
+// JSON decoding has already changed them. MCP arguments arrive as float64, and
+// past 2^53 the representable integers are spaced 2 apart, so 9007199254740995
+// is delivered as ...996. Nothing downstream can tell that apart from a value
+// the caller really sent, and committing it skips a record that was never
+// processed - the exact silent data loss manual commits exist to prevent.
+func TestParseCommitOffsets_RejectsInexactOffsets(t *testing.T) {
+	const inexact = float64(9007199254740995) // becomes 9007199254740996
+
+	args := map[string]any{
+		"offsets": []any{
+			map[string]any{"topic": "orders", "partition": float64(0), "offset": inexact},
+		},
+	}
+
+	offsets, err := parseCommitOffsets(manualCommitConfig(), args)
+	if err == nil {
+		t.Fatalf("Expected an error for an offset above 2^53, got offsets: %v", offsets)
+	}
+	if !strings.Contains(err.Error(), "2^53") {
+		t.Errorf("Expected the error to explain the 2^53 precision limit, got: %v", err)
+	}
+}
+
+// TestParseCommitOffsets_AcceptsLargestExactOffset pins the other side of the
+// bound so it is not tightened into rejecting offsets that are still exact.
+// 2^53 itself round-trips through float64 unchanged.
+func TestParseCommitOffsets_AcceptsLargestExactOffset(t *testing.T) {
+	const exact = float64(1 << 53)
+
+	args := map[string]any{
+		"offsets": []any{
+			map[string]any{"topic": "orders", "partition": float64(0), "offset": exact},
+		},
+	}
+
+	offsets, err := parseCommitOffsets(manualCommitConfig(), args)
+	if err != nil {
+		t.Fatalf("Expected 2^53 to be accepted, got error: %v", err)
+	}
+	if len(offsets) != 1 || offsets[0].Offset != 1<<53 {
+		t.Fatalf("Expected offset 2^53 to survive parsing, got %+v", offsets)
+	}
+}

@@ -456,13 +456,19 @@ func parseCommitOffsets(cfg config.Config, args map[string]any) ([]kafka.TopicPa
 		}
 
 		partition, err := wholeNumber(entry["partition"])
-		if err != nil || partition < 0 || partition > math.MaxInt32 {
-			return nil, fmt.Errorf("offsets[%d].partition must be a non-negative whole number", i)
+		if err != nil {
+			return nil, fmt.Errorf("offsets[%d].partition must be a non-negative whole number: %w", i, err)
+		}
+		if partition < 0 || partition > math.MaxInt32 {
+			return nil, fmt.Errorf("offsets[%d].partition must be a non-negative whole number no larger than %d, got %d", i, int64(math.MaxInt32), partition)
 		}
 
 		offset, err := wholeNumber(entry["offset"])
-		if err != nil || offset < 0 {
-			return nil, fmt.Errorf("offsets[%d].offset must be a non-negative whole number", i)
+		if err != nil {
+			return nil, fmt.Errorf("offsets[%d].offset must be a non-negative whole number: %w", i, err)
+		}
+		if offset < 0 {
+			return nil, fmt.Errorf("offsets[%d].offset must be a non-negative whole number, got %d", i, offset)
 		}
 
 		offsets = append(offsets, kafka.TopicPartitionOffset{
@@ -475,18 +481,31 @@ func parseCommitOffsets(cfg config.Config, args map[string]any) ([]kafka.TopicPa
 	return offsets, nil
 }
 
+// maxExactJSONInt is 2^53, the largest integer a float64 can hold without
+// losing its neighbours. Above it the representable values are spaced 2 or more
+// apart, so an integer that arrives here is not necessarily the integer that
+// was sent.
+const maxExactJSONInt = 1 << 53
+
 // wholeNumber extracts an integer from a JSON number (always a float64 once
-// decoded), rejecting fractional values that would silently truncate.
+// decoded), rejecting fractional values that would silently truncate and
+// values too large for the decoding to have been lossless.
 func wholeNumber(v any) (int64, error) {
 	f, ok := v.(float64)
 	if !ok {
 		return 0, fmt.Errorf("not a number")
 	}
-	// Trunc rejects fractions and NaN; the magnitude bound rejects infinities and
-	// values that would overflow the int64 conversion. MaxInt64 rounds up to 2^63
-	// as a float64, so the comparison has to be >=, not >.
-	if f != math.Trunc(f) || math.Abs(f) >= math.MaxInt64 {
+	// Trunc rejects fractions and NaN.
+	if f != math.Trunc(f) {
 		return 0, fmt.Errorf("not a whole number")
+	}
+	// The magnitude bound rejects infinities and, more importantly, integers
+	// that JSON decoding has already corrupted: offset 9007199254740995 becomes
+	// 9007199254740996 on the way in, and committing that would skip a record
+	// the caller never processed. It looks whole, so nothing downstream can tell
+	// it apart from a value that really was sent.
+	if math.Abs(f) > maxExactJSONInt {
+		return 0, fmt.Errorf("magnitude exceeds 2^53 (%d), above which JSON numbers cannot be decoded exactly, so this value may not be the one that was sent", int64(maxExactJSONInt))
 	}
 	return int64(f), nil
 }
