@@ -12,8 +12,37 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/modules/kafka"
 	"github.com/tuannvm/kafka-mcp-server/internal/config"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
+
+// createTestTopic creates a topic up front and fails the test if it cannot.
+// The confluent-local test broker does not auto-create on produce, so without
+// this the very first ProduceMessage returns UNKNOWN_TOPIC_OR_PARTITION and the
+// round-trip test dies before it reaches the consume/commit assertions it
+// exists to make. Tolerates TOPIC_ALREADY_EXISTS so reruns against a surviving
+// container are idempotent.
+func createTestTopic(t *testing.T, client *Client, topic string) {
+	t.Helper()
+
+	req := kmsg.NewCreateTopicsRequest()
+	reqTopic := kmsg.NewCreateTopicsRequestTopic()
+	reqTopic.Topic = topic
+	reqTopic.NumPartitions = 1
+	reqTopic.ReplicationFactor = 1
+	req.Topics = append(req.Topics, reqTopic)
+
+	resp, err := req.RequestWith(context.Background(), client.kgoClient)
+	require.NoError(t, err, "CreateTopics request should succeed")
+
+	for _, topicResp := range resp.Topics {
+		err := kerr.ErrorForCode(topicResp.ErrorCode)
+		if err != nil && err != kerr.TopicAlreadyExists {
+			t.Fatalf("creating test topic %q: %v", topic, err)
+		}
+	}
+}
 
 var testKafkaContainer *kafka.KafkaContainer
 var testKafkaBrokers []string
@@ -129,6 +158,8 @@ func TestProduceConsume_RoundTrip(t *testing.T) {
 	topic := "test-produce-consume"
 	key := "test-key-1"
 	value := "hello kafka " + time.Now().String()
+
+	createTestTopic(t, client, topic)
 
 	// Produce
 	err = client.ProduceMessage(ctx, topic, []byte(key), []byte(value))
