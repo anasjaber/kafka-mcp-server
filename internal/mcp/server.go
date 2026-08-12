@@ -8,10 +8,10 @@ import (
 	"os"
 	"time"
 
-	oauth "github.com/tuannvm/oauth-mcp-proxy"
-	"github.com/tuannvm/oauth-mcp-proxy/mark3labs"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tuannvm/kafka-mcp-server/internal/config"
+	oauth "github.com/tuannvm/oauth-mcp-proxy"
+	"github.com/tuannvm/oauth-mcp-proxy/mark3labs"
 )
 
 // NewMCPServer creates a new MCP server instance.

@@ -8,11 +8,11 @@ import (
 	"os/signal"
 	"syscall"
 
-	oauth "github.com/tuannvm/oauth-mcp-proxy"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tuannvm/kafka-mcp-server/internal/config"
 	"github.com/tuannvm/kafka-mcp-server/internal/kafka"
 	"github.com/tuannvm/kafka-mcp-server/internal/mcp"
+	oauth "github.com/tuannvm/oauth-mcp-proxy"
 )
 
 // Version is set during build via -X ldflags

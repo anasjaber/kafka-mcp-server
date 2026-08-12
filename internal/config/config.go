@@ -5,11 +5,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds the application configuration.
 type Config struct {
-	KafkaBrokers []string // List of Kafka broker addresses
+	KafkaBrokers  []string // List of Kafka broker addresses
 	KafkaClientID string   // Kafka client ID
 	// KafkaConsumerGroup is the consumer group this server joins. It is a
 	// separate identity from KafkaClientID: the client ID only labels the
@@ -19,7 +20,7 @@ type Config struct {
 	// the partitions between them, each seeing half the messages. Defaults to
 	// KafkaClientID so existing deployments keep their current group.
 	KafkaConsumerGroup string
-	MCPTransport string   // MCP transport method ("stdio" or "http")
+	MCPTransport       string // MCP transport method ("stdio" or "http")
 
 	// SASL Configuration
 	SASLMechanism string // "plain", "scram-sha-256", "scram-sha-512", or "" (disabled)
@@ -27,7 +28,7 @@ type Config struct {
 	SASLPassword  string
 
 	// TLS Configuration
-	TLSEnable            bool // Whether to enable TLS
+	TLSEnable             bool // Whether to enable TLS
 	TLSInsecureSkipVerify bool // Whether to skip TLS certificate verification (use with caution!)
 	// TODO: Add paths for CA cert, client cert, client key if needed
 
@@ -41,14 +42,20 @@ type Config struct {
 	// exact at-most-once data-loss window this option exists to close.
 	KafkaAutoCommit bool
 
+	// KafkaMaxPollWaitMs caps how long consume_messages waits when the topic has
+	// nothing new. A scheduled poller hits an empty topic most of the time, and
+	// that must return an empty batch quickly rather than block until the
+	// caller times out and reports a failure.
+	KafkaMaxPollWaitMs int
+
 	// HTTP Server Configuration
 	HTTPPort int // HTTP server port (default: 8080)
 
 	// OAuth Configuration
-	OAuthEnabled    bool
-	OAuthMode       string // "native" or "proxy"
-	OAuthProvider   string // "hmac", "okta", "google", "azure"
-	OAuthServerURL  string // Base URL for the MCP server
+	OAuthEnabled   bool
+	OAuthMode      string // "native" or "proxy"
+	OAuthProvider  string // "hmac", "okta", "google", "azure"
+	OAuthServerURL string // Base URL for the MCP server
 
 	// OIDC Configuration
 	OIDCIssuer       string
@@ -91,6 +98,15 @@ func LoadConfig() Config {
 	// passes kgo.DisableAutoCommit unconditionally). An unparseable value must
 	// fall back to the same safe default rather than silently begin committing
 	// at poll time, which would reintroduce the at-most-once loss window.
+	kafkaMaxPollWaitMs := 5000
+	if v := getEnv("KAFKA_MAX_POLL_WAIT_MS", ""); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			kafkaMaxPollWaitMs = n
+		} else {
+			slog.Warn("Invalid KAFKA_MAX_POLL_WAIT_MS value, using default", "value", v, "default", kafkaMaxPollWaitMs)
+		}
+	}
+
 	autoCommitStr := getEnv("KAFKA_AUTO_COMMIT", "false")
 	kafkaAutoCommit, err := strconv.ParseBool(autoCommitStr)
 	if err != nil {
@@ -128,19 +144,20 @@ func LoadConfig() Config {
 	jwtSecret := getEnv("JWT_SECRET", "")
 
 	return Config{
-		KafkaBrokers: strings.Split(brokers, ","),
-		KafkaClientID: clientID,
+		KafkaBrokers:       strings.Split(brokers, ","),
+		KafkaClientID:      clientID,
 		KafkaConsumerGroup: consumerGroup,
-		MCPTransport: mcpTransport,
+		MCPTransport:       mcpTransport,
 
 		SASLMechanism: saslMechanism,
 		SASLUser:      saslUser,
 		SASLPassword:  saslPassword,
 
-		TLSEnable:            tlsEnable,
+		TLSEnable:             tlsEnable,
 		TLSInsecureSkipVerify: tlsInsecureSkipVerify,
 
-		KafkaAutoCommit: kafkaAutoCommit,
+		KafkaAutoCommit:    kafkaAutoCommit,
+		KafkaMaxPollWaitMs: kafkaMaxPollWaitMs,
 
 		HTTPPort: httpPort,
 
@@ -165,4 +182,9 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// KafkaMaxPollWait is KafkaMaxPollWaitMs as a duration.
+func (c Config) KafkaMaxPollWait() time.Duration {
+	return time.Duration(c.KafkaMaxPollWaitMs) * time.Millisecond
 }

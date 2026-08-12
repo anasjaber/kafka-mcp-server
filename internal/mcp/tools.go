@@ -28,7 +28,7 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 		topic := req.GetString("topic", "")
 		keyArg := req.GetString("key", "")
 		value := req.GetString("value", "")
-		
+
 		if topic == "" {
 			return mcp.NewToolResultError("Missing required parameter: topic (string)"), nil
 		}
@@ -64,7 +64,7 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 	s.AddTool(consumeTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) { // Use mcp.CallToolRequest, mcp.CallToolResult
 		topicsArg := req.GetStringSlice("topics", []string{})
-		
+
 		// Handle max_messages parameter with default
 		maxMessages := int(req.GetFloat("max_messages", 10))
 		discardOutstanding := req.GetBool("discard_outstanding", false)

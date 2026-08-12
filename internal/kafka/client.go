@@ -3,11 +3,13 @@ package kafka
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"os"
 
@@ -175,6 +177,12 @@ type ClusterOverviewResult struct {
 // Client wraps the franz-go Kafka client.
 type Client struct {
 	kgoClient *kgo.Client
+
+	// maxPollWait caps how long a poll waits when the topic has nothing new.
+	// Zero means wait for the caller's context, which is the wrong default for
+	// a scheduled poller: an empty topic would block until the tool timeout and
+	// be reported as a failure instead of "no new messages".
+	maxPollWait time.Duration
 
 	// mu guards the outstanding-batch bookkeeping. consume_messages and
 	// commit_offsets are independent tool calls over ONE process-wide consumer,
@@ -357,7 +365,7 @@ func NewClient(cfg config.Config) (*Client, error) {
 	}
 	slog.Info("Successfully pinged Kafka brokers")
 
-	return &Client{kgoClient: cl}, nil
+	return &Client{kgoClient: cl, maxPollWait: cfg.KafkaMaxPollWait()}, nil
 }
 
 // ProduceMessage sends a message to the specified Kafka topic.
@@ -405,16 +413,33 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// 10..99 are gone. That defeats at-least-once delivery, which is the entire
 	// reason manual commits exist. Bounding the poll leaves the surplus
 	// buffered for the next call instead.
-	fetches := c.kgoClient.PollRecords(ctx, maxMessages)
+	// Bound how long an EMPTY topic can hold the call. PollRecords blocks until
+	// records arrive or ctx ends, so on a drained topic it would block until the
+	// caller's own timeout and surface as a failure. That is wrong for the
+	// primary use of this tool — a scheduled poller — where "nothing new" is the
+	// normal case and must return an empty batch, not an error. On expiry we
+	// fall through with whatever was fetched (usually none), which is a
+	// legitimate empty result rather than a failure.
+	pollCtx := ctx
+	if c.maxPollWait > 0 {
+		var cancel context.CancelFunc
+		pollCtx, cancel = context.WithTimeout(ctx, c.maxPollWait)
+		defer cancel()
+	}
+	fetches := c.kgoClient.PollRecords(pollCtx, maxMessages)
 	if fetches.IsClientClosed() {
 		return nil, fmt.Errorf("kafka client is closed")
 	}
 
-	// Check for general fetch errors
-	errs := fetches.Errors()
-	if len(errs) > 0 {
-		firstErr := errs[0]
-		return nil, fmt.Errorf("fetch error on topic %q (partition %d): %w", firstErr.Topic, firstErr.Partition, firstErr.Err)
+	// Check for general fetch errors. Our own poll bound expiring is NOT an
+	// error — it is how "the topic is empty" is reported — so it is filtered
+	// out here. A deadline on the CALLER's context still surfaces, because in
+	// that case pollCtx and ctx expire together and ctx.Err() is set too.
+	for _, e := range fetches.Errors() {
+		if errors.Is(e.Err, context.DeadlineExceeded) && ctx.Err() == nil {
+			continue
+		}
+		return nil, fmt.Errorf("fetch error on topic %q (partition %d): %w", e.Topic, e.Partition, e.Err)
 	}
 
 	consumedMessages, batch, skipped := collectMessages(fetches, topics, maxMessages)
