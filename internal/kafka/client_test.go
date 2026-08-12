@@ -49,7 +49,13 @@ var testKafkaBrokers []string
 
 // setupKafkaContainer starts a Kafka container for integration tests.
 func setupKafkaContainer(ctx context.Context) error {
-	// Skip if running in CI without Docker, or if explicitly disabled
+	// Skip if running in CI without Docker, or if explicitly disabled.
+	//
+	// NOTE: CI=true skips the container outright, so every broker-backed test in
+	// this file (TestNewClient_Connection, TestProduceConsume_RoundTrip,
+	// TestListTopics) is SKIPPED in CI and gates nothing there. They only run
+	// locally, against a real broker. Removing this skip requires CI to provide
+	// a Docker daemon for testcontainers.
 	if os.Getenv("CI") == "true" || os.Getenv("SKIP_KAFKA_TESTS") == "true" {
 		return fmt.Errorf("skipping Kafka container setup")
 	}
@@ -119,6 +125,10 @@ func getTestConfig() config.Config {
 	return config.Config{
 		KafkaBrokers:  testKafkaBrokers,
 		KafkaClientID: "test-mcp-client",
+		// Deliberately different from the client ID, so the round-trip test
+		// proves commits land in the CONFIGURED group rather than in a group
+		// named after the client.
+		KafkaConsumerGroup: "test-mcp-group",
 		// Manual commits, so TestProduceConsume_RoundTrip can commit explicitly.
 		KafkaAutoCommit: false,
 		// Add SASL/TLS config here if testing those features
@@ -182,6 +192,17 @@ func TestProduceConsume_RoundTrip(t *testing.T) {
 	assert.True(t, consumedMsg.Offset >= 0, "Offset should be non-negative")
 	assert.True(t, consumedMsg.Timestamp > 0, "Timestamp should be positive")
 
+	// A second consume must be refused while this batch is uncommitted. The
+	// bounded context is a safety net: if the guard ever regresses this call
+	// polls an empty topic and would otherwise block until the test timeout.
+	// The assertion on the message is what distinguishes the guard's refusal
+	// from that deadline.
+	guardCtx, cancelGuard := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelGuard()
+	_, err = client.ConsumeMessages(guardCtx, []string{topic}, 1, false)
+	require.Error(t, err, "A second consume must fail while the first batch is outstanding")
+	assert.Contains(t, err.Error(), "commit_offsets", "the refusal must come from the outstanding-batch guard, not from a timeout")
+
 	// Auto-commit is off for this config, so commit the processed offset explicitly.
 	result, err := client.CommitOffsets(ctx, []TopicPartitionOffset{{
 		Topic:     consumedMsg.Topic,
@@ -190,6 +211,38 @@ func TestProduceConsume_RoundTrip(t *testing.T) {
 	}})
 	require.NoError(t, err, "Committing offsets should succeed")
 	require.Len(t, result.Committed, 1)
+	assert.Empty(t, result.Withheld)
+
+	// Ask the broker what it actually stored. Asserting only that CommitOffsets
+	// returned nil proves nothing: `return nil` would pass that. The group's
+	// committed offset is the next offset to read, so it must be last+1.
+	stored := fetchCommittedOffset(t, client, consumerGroup(cfg), topic, consumedMsg.Partition)
+	assert.Equal(t, consumedMsg.Offset+1, stored,
+		"the broker must hold the committed offset, not just a nil error")
+
+	// The batch is committed, so it is no longer outstanding and the next
+	// consume is allowed. Checked as state rather than by consuming again:
+	// the topic is now empty, so another poll would just block.
+	client.mu.Lock()
+	outstanding := client.outstanding
+	client.mu.Unlock()
+	assert.Empty(t, outstanding, "A successful commit must release the outstanding batch")
+}
+
+// fetchCommittedOffset reads back what the broker stored for a group, so a
+// commit can be proven rather than assumed. Returns -1 when nothing is stored.
+func fetchCommittedOffset(t *testing.T, client *Client, group, topic string, partition int32) int64 {
+	t.Helper()
+
+	offsets, err := client.fetchGroupOffsetsAndLag(context.Background(), group)
+	require.NoError(t, err, "fetching committed offsets for group %q should succeed", group)
+
+	for _, o := range offsets {
+		if o.Topic == topic && o.Partition == partition {
+			return o.CommitOffset
+		}
+	}
+	return -1
 }
 
 // TestPlanCommit_NoOutstandingBatch covers the fallback path, where the server
