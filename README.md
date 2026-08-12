@@ -372,13 +372,13 @@ The server can be configured using the following environment variables:
 | `KAFKA_SASL_PASSWORD` | Password for SASL authentication | `""` |
 | `KAFKA_TLS_ENABLE` | Enable TLS for Kafka connection (`true` or `false`) | `false` |
 | `KAFKA_TLS_INSECURE_SKIP_VERIFY` | Skip TLS certificate verification (`true` or `false`) | `false` |
-| `KAFKA_AUTO_COMMIT` | Commit consumed offsets automatically at poll time (`true` or `false`). Set to `false` for at-least-once delivery, where the caller commits with the `commit_offsets` tool after processing | `true` |
+| `KAFKA_AUTO_COMMIT` | Commit consumed offsets automatically at poll time (`true` or `false`). Leave `false` for at-least-once delivery, where the caller commits with the `commit_offsets` tool after processing | `false` |
 
 ### At-least-once delivery
 
-By default (`KAFKA_AUTO_COMMIT=true`) offsets are committed when messages are polled, so a message is considered delivered before the caller has done anything with it: if downstream processing fails, that message is gone.
+With `KAFKA_AUTO_COMMIT=true`, offsets are committed when messages are polled, so a message counts as delivered before the caller has done anything with it: if downstream processing fails, that message is gone.
 
-Set `KAFKA_AUTO_COMMIT=false` to take control of commits:
+The default is `false`, which matches how this server has always behaved — it has never committed offsets, because `NewClient` passes `kgo.DisableAutoCommit()`. The difference is that you can now finish the job:
 
 1. Call `consume_messages` - nothing is committed.
 2. Durably process/persist the messages.

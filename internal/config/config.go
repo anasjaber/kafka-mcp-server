@@ -25,9 +25,12 @@ type Config struct {
 
 	// Consumer Configuration
 	// KafkaAutoCommit controls whether consumed offsets are committed automatically
-	// at poll time (true, default) or only when the caller invokes the commit_offsets
-	// tool (false). Set to false for at-least-once delivery, where the caller must
-	// durably process messages before committing.
+	// at poll time (true) or only when the caller invokes the commit_offsets tool
+	// (false, default). The default is false because it preserves this server's
+	// long-standing behaviour: NewClient has always passed kgo.DisableAutoCommit()
+	// unconditionally, so offsets were never committed at all. Defaulting to true
+	// would make every existing deployment start committing at poll time — the
+	// exact at-most-once data-loss window this option exists to close.
 	KafkaAutoCommit bool
 
 	// HTTP Server Configuration
@@ -69,13 +72,15 @@ func LoadConfig() Config {
 	tlsInsecureSkipVerify, _ := strconv.ParseBool(tlsInsecureSkipVerifyStr)
 
 	// Consumer Env Vars.
-	// Defaults to true so existing deployments keep the auto-commit behaviour they
-	// have today; an unparseable value must not silently switch to manual commits.
-	autoCommitStr := getEnv("KAFKA_AUTO_COMMIT", "true")
+	// Defaults to false, matching how this server has always behaved (NewClient
+	// passes kgo.DisableAutoCommit unconditionally). An unparseable value must
+	// fall back to the same safe default rather than silently begin committing
+	// at poll time, which would reintroduce the at-most-once loss window.
+	autoCommitStr := getEnv("KAFKA_AUTO_COMMIT", "false")
 	kafkaAutoCommit, err := strconv.ParseBool(autoCommitStr)
 	if err != nil {
-		slog.Warn("Invalid KAFKA_AUTO_COMMIT value, using default true", "value", autoCommitStr)
-		kafkaAutoCommit = true
+		slog.Warn("Invalid KAFKA_AUTO_COMMIT value, using default false", "value", autoCommitStr)
+		kafkaAutoCommit = false
 	}
 
 	// HTTP Port

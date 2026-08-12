@@ -153,13 +153,15 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.OAuthProvider != "okta" {
 		t.Errorf("Expected default OAuthProvider okta, got %s", cfg.OAuthProvider)
 	}
-	if !cfg.KafkaAutoCommit {
-		t.Errorf("Expected default KafkaAutoCommit true, got %v", cfg.KafkaAutoCommit)
+	if cfg.KafkaAutoCommit {
+		t.Errorf("Expected default KafkaAutoCommit false, got %v", cfg.KafkaAutoCommit)
 	}
 }
 
-// TestLoadConfig_AutoCommit pins the default to true: manual commit mode must
-// be opted into explicitly, and a typo must not silently disable committing.
+// TestLoadConfig_AutoCommit pins the default to false. NewClient has always
+// passed kgo.DisableAutoCommit() unconditionally, so this server has never
+// committed offsets; defaulting to true would silently start committing at poll
+// time for every existing deployment. A typo must not enable it either.
 func TestLoadConfig_AutoCommit(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -167,11 +169,12 @@ func TestLoadConfig_AutoCommit(t *testing.T) {
 		set      bool
 		expected bool
 	}{
-		{name: "Unset defaults to true", set: false, expected: true},
+		{name: "Unset defaults to false", set: false, expected: false},
 		{name: "Explicit false", value: "false", set: true, expected: false},
 		{name: "Explicit true", value: "true", set: true, expected: true},
 		{name: "Zero means false", value: "0", set: true, expected: false},
-		{name: "Invalid value falls back to true", value: "maybe", set: true, expected: true},
+		{name: "One means true", value: "1", set: true, expected: true},
+		{name: "Invalid value falls back to false", value: "maybe", set: true, expected: false},
 	}
 
 	for _, tt := range tests {

@@ -27,7 +27,7 @@ Produces a single message to a specified Kafka topic. Use this tool when you nee
 
 Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets.
 
-Offsets are committed automatically unless the server runs with `KAFKA_AUTO_COMMIT=false`, in which case nothing is committed here and the caller must call [`commit_offsets`](#commit_offsets) once the messages are durably processed.
+Nothing is committed here by default (`KAFKA_AUTO_COMMIT=false`): the caller must call [`commit_offsets`](#commit_offsets) once the messages are durably processed. Only when the server runs with `KAFKA_AUTO_COMMIT=true` are offsets committed automatically at poll time.
 
 **Sample Prompt:**
 > "Retrieve the latest messages from the customer-events topic so I can see recent customer activity."
