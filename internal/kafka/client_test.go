@@ -171,7 +171,7 @@ func TestProduceConsume_RoundTrip(t *testing.T) {
 
 	// ConsumeMessages requires the client to be configured as a consumer group
 	// NewClient already configures ConsumerGroup(cfg.KafkaClientID)
-	messages, err := client.ConsumeMessages(ctx, []string{topic}, 1)
+	messages, err := client.ConsumeMessages(ctx, []string{topic}, 1, false)
 	require.NoError(t, err, "ConsumeMessages should succeed")
 	require.Len(t, messages, 1, "Should consume exactly one message")
 
@@ -183,18 +183,21 @@ func TestProduceConsume_RoundTrip(t *testing.T) {
 	assert.True(t, consumedMsg.Timestamp > 0, "Timestamp should be positive")
 
 	// Auto-commit is off for this config, so commit the processed offset explicitly.
-	err = client.CommitOffsets(ctx, []TopicPartitionOffset{{
+	result, err := client.CommitOffsets(ctx, []TopicPartitionOffset{{
 		Topic:     consumedMsg.Topic,
 		Partition: consumedMsg.Partition,
 		Offset:    consumedMsg.Offset,
 	}})
-	assert.NoError(t, err, "Committing offsets should succeed")
+	require.NoError(t, err, "Committing offsets should succeed")
+	require.Len(t, result.Committed, 1)
 }
 
-// TestToEpochOffsets guards the off-by-one that makes manual commits correct:
-// a committed offset is the NEXT offset to read, so the last processed offset
-// must be advanced by one.
-func TestToEpochOffsets(t *testing.T) {
+// TestPlanCommit_NoOutstandingBatch covers the fallback path, where the server
+// has no record of handing these offsets out (a restart mid-processing, or a
+// caller committing offsets obtained elsewhere). There is nothing to detect a
+// gap against, so the highest offset wins and the leader epoch is honestly
+// reported as unknown.
+func TestPlanCommit_NoOutstandingBatch(t *testing.T) {
 	tests := []struct {
 		name     string
 		offsets  []TopicPartitionOffset
@@ -237,10 +240,8 @@ func TestToEpochOffsets(t *testing.T) {
 			},
 		},
 		{
-			// The discriminating case: a plain map assignment would let the
-			// LAST entry win and commit 11, silently rewinding the group and
-			// re-delivering offsets 11..99. Callers that pass a whole consumed
-			// batch have no guaranteed ordering, so this is the realistic shape.
+			// A plain map assignment would let the LAST entry win and commit 11,
+			// silently rewinding the group and re-delivering offsets 11..99.
 			name: "out-of-order batch never commits backwards",
 			offsets: []TopicPartitionOffset{
 				{Topic: "orders", Partition: 0, Offset: 99},
@@ -255,15 +256,311 @@ func TestToEpochOffsets(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, toEpochOffsets(tt.offsets))
+			commits, result := planCommit(nil, tt.offsets)
+			assert.Equal(t, tt.expected, commits)
+			assert.Empty(t, result.Withheld, "nothing can be withheld when there is no batch to compare against")
 		})
 	}
 }
 
+// batchOf builds an outstanding batch for one topic/partition from
+// offset:epoch pairs, in the order given.
+func batchOf(topic string, partition int32, offsets ...offsetEpoch) outstandingBatch {
+	return outstandingBatch{topic: {partition: offsets}}
+}
+
+// TestPlanCommit_StopsAtGap is the finding this whole mechanism exists for.
+// Offsets 40, 41 and 42 were handed out; 41 FAILED to process, so the caller
+// reports 40 and 42. Committing the numerically highest (43) tells Kafka that
+// 41 is done, and it is never redelivered - silent, permanent data loss on the
+// one record that actually needs a retry.
+func TestPlanCommit_StopsAtGap(t *testing.T) {
+	batch := batchOf("orders", 0,
+		offsetEpoch{offset: 40, epoch: 7},
+		offsetEpoch{offset: 41, epoch: 7},
+		offsetEpoch{offset: 42, epoch: 7},
+	)
+
+	commits, result := planCommit(batch, []TopicPartitionOffset{
+		{Topic: "orders", Partition: 0, Offset: 40},
+		{Topic: "orders", Partition: 0, Offset: 42},
+	})
+
+	assert.Equal(t, map[string]map[int32]kgo.EpochOffset{
+		"orders": {0: {Epoch: 7, Offset: 41}},
+	}, commits, "must commit up to the hole (41), not past it (43)")
+
+	require.Len(t, result.Committed, 1)
+	assert.Equal(t, CommittedOffset{
+		Topic: "orders", Partition: 0,
+		LastProcessedOffset: 40, CommittedOffset: 41, LeaderEpoch: 7,
+	}, result.Committed[0])
+
+	require.Len(t, result.Withheld, 1, "offset 42 sits above the hole and must be reported, not silently dropped")
+	assert.Equal(t, int64(42), result.Withheld[0].Offset)
+	assert.Contains(t, result.Withheld[0].Reason, "41", "the reason must name the offset that blocked progress")
+}
+
+// TestPlanCommit_ContiguousBatchCommitsEverything is the happy path: no gap, so
+// the whole batch is committed and nothing is withheld.
+func TestPlanCommit_ContiguousBatchCommitsEverything(t *testing.T) {
+	batch := batchOf("orders", 0,
+		offsetEpoch{offset: 40, epoch: 7},
+		offsetEpoch{offset: 41, epoch: 7},
+		offsetEpoch{offset: 42, epoch: 8},
+	)
+
+	commits, result := planCommit(batch, []TopicPartitionOffset{
+		{Topic: "orders", Partition: 0, Offset: 42},
+		{Topic: "orders", Partition: 0, Offset: 40},
+		{Topic: "orders", Partition: 0, Offset: 41},
+	})
+
+	assert.Equal(t, map[string]map[int32]kgo.EpochOffset{
+		"orders": {0: {Epoch: 8, Offset: 43}},
+	}, commits)
+	assert.Empty(t, result.Withheld)
+}
+
+// TestPlanCommit_GapAtTheStartCommitsNothing covers the caller that failed the
+// very first record of the batch: there is no contiguous prefix at all, so
+// nothing may be committed and the whole report is withheld.
+func TestPlanCommit_GapAtTheStartCommitsNothing(t *testing.T) {
+	batch := batchOf("orders", 0,
+		offsetEpoch{offset: 40, epoch: 7},
+		offsetEpoch{offset: 41, epoch: 7},
+	)
+
+	commits, result := planCommit(batch, []TopicPartitionOffset{
+		{Topic: "orders", Partition: 0, Offset: 41},
+	})
+
+	assert.Empty(t, commits, "offset 40 was never processed, so nothing may be committed")
+	assert.Empty(t, result.Committed)
+	require.Len(t, result.Withheld, 1)
+	assert.Contains(t, result.Withheld[0].Reason, "40")
+}
+
+// TestPlanCommit_CommitsTheRealLeaderEpoch pins the epoch passthrough. A
+// hardcoded -1 disables franz-go's log-truncation protection: the broker can no
+// longer tell that the offset was read from a leader that has since been
+// superseded, and accepts a commit for data that was truncated away.
+func TestPlanCommit_CommitsTheRealLeaderEpoch(t *testing.T) {
+	batch := batchOf("orders", 2, offsetEpoch{offset: 100, epoch: 12})
+
+	commits, result := planCommit(batch, []TopicPartitionOffset{
+		{Topic: "orders", Partition: 2, Offset: 100},
+	})
+
+	assert.Equal(t, int32(12), commits["orders"][2].Epoch, "the epoch the record was fetched under must be committed")
+	require.Len(t, result.Committed, 1)
+	assert.Equal(t, int32(12), result.Committed[0].LeaderEpoch)
+}
+
+// TestPlanCommit_OffsetOutsideBatchIsWithheld covers an offset the server never
+// handed out. It cannot be tied to this batch's progress, so it is reported
+// rather than committed on trust.
+func TestPlanCommit_OffsetOutsideBatchIsWithheld(t *testing.T) {
+	batch := batchOf("orders", 0, offsetEpoch{offset: 40, epoch: 3})
+
+	commits, result := planCommit(batch, []TopicPartitionOffset{
+		{Topic: "orders", Partition: 0, Offset: 40},
+		{Topic: "orders", Partition: 0, Offset: 41},
+	})
+
+	assert.Equal(t, map[string]map[int32]kgo.EpochOffset{
+		"orders": {0: {Epoch: 3, Offset: 41}},
+	}, commits)
+	require.Len(t, result.Withheld, 1)
+	assert.Equal(t, int64(41), result.Withheld[0].Offset)
+	assert.Contains(t, result.Withheld[0].Reason, "outstanding batch")
+}
+
+// TestPlanCommit_ResultReportsOnlyWhatWasSent is the truthfulness check. The
+// old response iterated the caller's raw input, so inputs 99 and 10 on one
+// partition were reported as "committed 100 and 11" when only 100 ever reached
+// Kafka - the caller would believe offset 11 was durable when the group was
+// sitting at 100.
+func TestPlanCommit_ResultReportsOnlyWhatWasSent(t *testing.T) {
+	commits, result := planCommit(nil, []TopicPartitionOffset{
+		{Topic: "orders", Partition: 0, Offset: 99},
+		{Topic: "orders", Partition: 0, Offset: 10},
+	})
+
+	assert.Equal(t, map[string]map[int32]kgo.EpochOffset{
+		"orders": {0: {Epoch: -1, Offset: 100}},
+	}, commits)
+	require.Len(t, result.Committed, 1, "one commit was sent, so exactly one commit may be reported")
+	assert.Equal(t, int64(100), result.Committed[0].CommittedOffset)
+	assert.Equal(t, int64(99), result.Committed[0].LastProcessedOffset)
+}
+
+// TestPlanCommit_ResultIsStable guards the report against Go's randomised map
+// iteration, which would otherwise reorder it between identical calls.
+func TestPlanCommit_ResultIsStable(t *testing.T) {
+	batch := outstandingBatch{
+		"orders": {
+			0: {{offset: 1, epoch: 1}, {offset: 2, epoch: 1}},
+			1: {{offset: 5, epoch: 1}},
+		},
+		"events": {0: {{offset: 9, epoch: 1}}},
+	}
+	offsets := []TopicPartitionOffset{
+		{Topic: "orders", Partition: 1, Offset: 5},
+		{Topic: "events", Partition: 0, Offset: 9},
+		{Topic: "orders", Partition: 0, Offset: 2},
+	}
+
+	_, first := planCommit(batch, offsets)
+	for i := 0; i < 20; i++ {
+		_, again := planCommit(batch, offsets)
+		require.Equal(t, first, again, "the report must not depend on map iteration order")
+	}
+	assert.Equal(t, "events", first.Committed[0].Topic)
+}
+
 func TestCommitOffsets_NoOffsets(t *testing.T) {
 	client := &Client{}
-	err := client.CommitOffsets(context.Background(), nil)
+	result, err := client.CommitOffsets(context.Background(), nil)
 	assert.Error(t, err, "Committing an empty offset list should fail before touching the client")
+	assert.Nil(t, result)
+}
+
+// TestBeginBatch_RejectsSecondConsumeWhileOutstanding covers the interleaving
+// this state exists to stop: consume_messages and commit_offsets are separate
+// calls over ONE process-wide consumer, so a second consumer would be handed
+// the next records while the first caller's batch is still uncommitted - and
+// either caller's commit would then advance the other's progress.
+func TestBeginBatch_RejectsSecondConsumeWhileOutstanding(t *testing.T) {
+	client := &Client{outstanding: batchOf("orders", 0,
+		offsetEpoch{offset: 40, epoch: 1},
+		offsetEpoch{offset: 41, epoch: 1},
+	)}
+
+	err := client.beginBatch(false)
+
+	require.Error(t, err, "a second consume must fail loudly while a batch is outstanding")
+	assert.Contains(t, err.Error(), "commit_offsets", "the error must tell the caller how to proceed")
+	assert.Contains(t, err.Error(), "discard_outstanding", "the error must name the override")
+	assert.Contains(t, err.Error(), "orders[0] offsets 40-41", "the error must say which messages are outstanding")
+	assert.NotNil(t, client.outstanding, "a rejected consume must not clear the batch it rejected for")
+}
+
+// TestBeginBatch_DiscardOverridesOutstanding covers the deliberate escape
+// hatch: the caller says it is abandoning the batch, so consumption proceeds
+// and the abandoned offsets are forgotten rather than committed.
+func TestBeginBatch_DiscardOverridesOutstanding(t *testing.T) {
+	client := &Client{outstanding: batchOf("orders", 0, offsetEpoch{offset: 40, epoch: 1})}
+
+	require.NoError(t, client.beginBatch(true))
+	assert.Empty(t, client.outstanding, "the discarded batch must not linger and be committed later")
+	assert.True(t, client.consuming)
+}
+
+// TestBeginBatch_RejectsConcurrentConsume covers the window the outstanding
+// batch alone cannot: while a poll is in flight the batch it will produce does
+// not exist yet, so a second caller would sail past the outstanding check and
+// both would poll the same consumer.
+func TestBeginBatch_RejectsConcurrentConsume(t *testing.T) {
+	client := &Client{}
+	require.NoError(t, client.beginBatch(false))
+
+	err := client.beginBatch(false)
+	require.Error(t, err, "a consume must fail while another is already polling")
+	assert.Contains(t, err.Error(), "already in flight")
+
+	// Once the first call finishes, the next one is allowed again.
+	client.endBatch(nil)
+	assert.NoError(t, client.beginBatch(false))
+}
+
+// TestEndBatch_SortsOffsets pins the invariant planCommit depends on: it walks
+// each partition's offsets in ascending order to find the gap, so an
+// out-of-order batch would report a gap that is not there.
+func TestEndBatch_SortsOffsets(t *testing.T) {
+	client := &Client{}
+	client.endBatch(batchOf("orders", 0,
+		offsetEpoch{offset: 42, epoch: 1},
+		offsetEpoch{offset: 40, epoch: 1},
+		offsetEpoch{offset: 41, epoch: 1},
+	))
+
+	assert.Equal(t, []offsetEpoch{
+		{offset: 40, epoch: 1},
+		{offset: 41, epoch: 1},
+		{offset: 42, epoch: 1},
+	}, client.outstanding["orders"][0])
+}
+
+// fetchOf builds a synthetic fetch result, which is how the record-handling
+// path gets tested without a broker.
+func fetchOf(topic string, partition int32, records ...*kgo.Record) kgo.FetchTopic {
+	for _, rec := range records {
+		rec.Topic = topic
+		rec.Partition = partition
+	}
+	return kgo.FetchTopic{
+		Topic:      topic,
+		Partitions: []kgo.FetchPartition{{Partition: partition, Records: records}},
+	}
+}
+
+// TestCollectMessages_FiltersTopicsNotRequested covers the subscription leak.
+// AddConsumeTopics accumulates a union that outlives the call which added it,
+// so after consume_messages(["A"]) a later consume_messages(["B"]) still
+// fetches topic A records. Returning them answers a question the caller did not
+// ask, and the caller then commits offsets for a topic it knows nothing about.
+func TestCollectMessages_FiltersTopicsNotRequested(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		fetchOf("A", 0, &kgo.Record{Offset: 1, Value: []byte("a1")}),
+		fetchOf("B", 0, &kgo.Record{Offset: 7, Value: []byte("b7")}),
+	}}}
+
+	messages, batch, skipped := collectMessages(fetches, []string{"B"}, 10)
+
+	require.Len(t, messages, 1, "only topic B was requested")
+	assert.Equal(t, "B", messages[0].Topic)
+	assert.Equal(t, int64(7), messages[0].Offset)
+	assert.Equal(t, 1, skipped)
+	assert.NotContains(t, batch, "A", "an unrequested topic must not enter the outstanding batch either")
+}
+
+// TestCollectMessages_CapturesLeaderEpoch pins the epoch capture at its source.
+// Without it there is nothing for the commit to send but -1.
+func TestCollectMessages_CapturesLeaderEpoch(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		fetchOf("orders", 3,
+			&kgo.Record{Offset: 40, LeaderEpoch: 9},
+			&kgo.Record{Offset: 41, LeaderEpoch: 9},
+		),
+	}}}
+
+	messages, batch, _ := collectMessages(fetches, []string{"orders"}, 10)
+
+	require.Len(t, messages, 2)
+	assert.Equal(t, int32(9), messages[0].LeaderEpoch)
+	assert.Equal(t, []offsetEpoch{
+		{offset: 40, epoch: 9},
+		{offset: 41, epoch: 9},
+	}, batch["orders"][3], "the batch carries the epoch through to the commit")
+}
+
+// TestCollectMessages_HonoursMaxMessages keeps the truncation bound intact, and
+// pins that untruncated records stay out of the outstanding batch: a batch
+// entry for a record the caller never saw would be a gap it can never fill.
+func TestCollectMessages_HonoursMaxMessages(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		fetchOf("orders", 0,
+			&kgo.Record{Offset: 1},
+			&kgo.Record{Offset: 2},
+			&kgo.Record{Offset: 3},
+		),
+	}}}
+
+	messages, batch, _ := collectMessages(fetches, []string{"orders"}, 2)
+
+	require.Len(t, messages, 2)
+	assert.Len(t, batch["orders"][0], 2)
 }
 
 func TestListTopics(t *testing.T) {

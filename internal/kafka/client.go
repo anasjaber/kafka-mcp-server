@@ -5,6 +5,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"sort"
+	"strings"
+	"sync"
 
 	"os"
 
@@ -22,9 +25,52 @@ type Message struct {
 	Topic     string `json:"topic"`
 	Partition int32  `json:"partition"`
 	Offset    int64  `json:"offset"`
-	Key       string `json:"key"`
-	Value     string `json:"value"`
-	Timestamp int64  `json:"timestamp"` // Unix milliseconds
+	// LeaderEpoch is the leader epoch this record was fetched under. Committing
+	// it back tells the broker which leader the offset was read from, which is
+	// what lets the broker reject a commit whose offset a leader change has
+	// truncated away. -1 means unknown.
+	LeaderEpoch int32  `json:"leader_epoch"`
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	Timestamp   int64  `json:"timestamp"` // Unix milliseconds
+}
+
+// offsetEpoch pairs a record offset with the leader epoch it was fetched under.
+type offsetEpoch struct {
+	offset int64
+	epoch  int32
+}
+
+// outstandingBatch records the offsets ConsumeMessages actually handed to a
+// caller: topic -> partition -> offsets, ascending. It is what ties a commit to
+// the batch it belongs to.
+type outstandingBatch map[string]map[int32][]offsetEpoch
+
+// CommittedOffset describes one partition's commit exactly as it was sent to
+// Kafka.
+type CommittedOffset struct {
+	Topic               string `json:"topic"`
+	Partition           int32  `json:"partition"`
+	LastProcessedOffset int64  `json:"last_processed_offset"`
+	CommittedOffset     int64  `json:"committed_offset"`
+	LeaderEpoch         int32  `json:"leader_epoch"`
+}
+
+// WithheldOffset describes an offset the caller reported as processed that was
+// deliberately NOT committed, and why.
+type WithheldOffset struct {
+	Topic     string `json:"topic"`
+	Partition int32  `json:"partition"`
+	Offset    int64  `json:"offset"`
+	Reason    string `json:"reason"`
+}
+
+// CommitResult reports what CommitOffsets did. It is built from the commits
+// that were actually sent, never from the caller's raw input, so it cannot
+// report progress that was not made.
+type CommitResult struct {
+	Committed []CommittedOffset `json:"committed"`
+	Withheld  []WithheldOffset  `json:"withheld,omitempty"`
 }
 
 // TopicPartitionOffset identifies the offset of the last successfully processed
@@ -129,6 +175,90 @@ type ClusterOverviewResult struct {
 // Client wraps the franz-go Kafka client.
 type Client struct {
 	kgoClient *kgo.Client
+
+	// mu guards the outstanding-batch bookkeeping. consume_messages and
+	// commit_offsets are independent tool calls over ONE process-wide consumer,
+	// so without this two callers interleave and each silently advances the
+	// other's progress: caller A's commit marks caller B's un-processed
+	// messages as done.
+	mu sync.Mutex
+	// consuming is true while a poll is in flight. The batch that poll will
+	// produce is not known until it returns, so this flag - not outstanding -
+	// is what stops a second consumer racing in during the poll.
+	consuming bool
+	// outstanding is the batch most recently returned to a caller and not yet
+	// committed or explicitly discarded. It is replaced wholesale and never
+	// mutated in place, so a snapshot taken under the lock stays valid once the
+	// lock is released.
+	outstanding outstandingBatch
+}
+
+// beginBatch reserves the consumer for one ConsumeMessages call. It fails
+// instead of blocking or queueing: a caller whose batch is still outstanding
+// needs to be told, not quietly served a batch whose offsets it can no longer
+// commit independently.
+func (c *Client) beginBatch(discardOutstanding bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.consuming {
+		return fmt.Errorf("another consume_messages call is already in flight on this server; wait for it to return, then commit or discard its batch")
+	}
+	if len(c.outstanding) > 0 && !discardOutstanding {
+		return fmt.Errorf("%s. Commit them with commit_offsets first, or pass discard_outstanding=true to abandon that batch and consume anyway", describeBatch(c.outstanding))
+	}
+
+	c.outstanding = nil
+	c.consuming = true
+	return nil
+}
+
+// endBatch publishes the batch just handed to the caller and releases the
+// reservation. It runs on every ConsumeMessages exit path, including errors,
+// or the server would refuse to consume for the rest of its life.
+func (c *Client) endBatch(batch outstandingBatch) {
+	// planCommit walks each partition's offsets ascending to find the gap, so
+	// sort here rather than trusting fetch order to stay ascending forever.
+	for _, partitions := range batch {
+		for _, offsets := range partitions {
+			sort.Slice(offsets, func(i, j int) bool { return offsets[i].offset < offsets[j].offset })
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.consuming = false
+	c.outstanding = batch
+}
+
+// describeBatch renders an outstanding batch for an error message.
+func describeBatch(batch outstandingBatch) string {
+	total := 0
+	topics := make([]string, 0, len(batch))
+	for topic := range batch {
+		topics = append(topics, topic)
+	}
+	sort.Strings(topics)
+
+	parts := make([]string, 0, len(batch))
+	for _, topic := range topics {
+		partitions := make([]int32, 0, len(batch[topic]))
+		for partition := range batch[topic] {
+			partitions = append(partitions, partition)
+		}
+		sort.Slice(partitions, func(i, j int) bool { return partitions[i] < partitions[j] })
+
+		for _, partition := range partitions {
+			offsets := batch[topic][partition]
+			if len(offsets) == 0 {
+				continue
+			}
+			total += len(offsets)
+			parts = append(parts, fmt.Sprintf("%s[%d] offsets %d-%d", topic, partition, offsets[0].offset, offsets[len(offsets)-1].offset))
+		}
+	}
+
+	return fmt.Sprintf("%d message(s) from an earlier consume_messages are still outstanding: %s", total, strings.Join(parts, ", "))
 }
 
 // consumerGroup returns the group this client joins, falling back to the client
@@ -246,9 +376,18 @@ func (c *Client) ProduceMessage(ctx context.Context, topic string, key, value []
 // ConsumeMessages polls for messages from the specified topics.
 // It requires the client to have been initialized with consumer group options.
 // It returns a slice of consumed messages or an error.
-func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessages int) ([]Message, error) {
+func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessages int, discardOutstanding bool) ([]Message, error) {
 	// Note: This function assumes the kgo.Client was already configured with
 	// kgo.ConsumerGroup(...) during its creation in NewClient.
+
+	if err := c.beginBatch(discardOutstanding); err != nil {
+		return nil, err
+	}
+	batch := outstandingBatch{}
+	// Deferred so every path - including the early error returns below -
+	// releases the reservation. The closure reads batch at call time, so error
+	// paths publish the empty batch they built.
+	defer func() { c.endBatch(batch) }()
 
 	// Add the requested topics to the subscription.
 	// Note: These topics will remain in the subscription until the client is closed
@@ -278,24 +417,9 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 		return nil, fmt.Errorf("fetch error on topic %q (partition %d): %w", firstErr.Topic, firstErr.Partition, firstErr.Err)
 	}
 
-	consumedMessages := make([]Message, 0, maxMessages)
-	iter := fetches.RecordIter()
-	count := 0
-	for !iter.Done() && count < maxMessages {
-		rec := iter.Next()
+	consumedMessages, batch, skipped := collectMessages(fetches, topics, maxMessages)
 
-		consumedMessages = append(consumedMessages, Message{
-			Topic:     rec.Topic,
-			Partition: rec.Partition,
-			Offset:    rec.Offset,
-			Key:       string(rec.Key),
-			Value:     string(rec.Value),
-			Timestamp: rec.Timestamp.UnixMilli(),
-		})
-		count++
-	}
-
-	slog.InfoContext(ctx, "Finished polling", "messagesConsumed", len(consumedMessages))
+	slog.InfoContext(ctx, "Finished polling", "messagesConsumed", len(consumedMessages), "recordsFromOtherTopicsSkipped", skipped)
 
 	// Note: Committing offsets is crucial for consumer groups.
 	// With KAFKA_AUTO_COMMIT=false (the DEFAULT) nothing is committed here: the
@@ -306,49 +430,211 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	return consumedMessages, nil
 }
 
-// toEpochOffsets converts last-processed offsets into the map kgo expects,
-// advancing each offset by one.
+// collectMessages turns a fetch into the messages to return plus the record of
+// what was handed out, and reports how many records it skipped.
 //
-// A Kafka committed offset is the NEXT offset to read, not the last one read,
-// so committing the offset of the last processed record verbatim would replay
-// that record forever. Later entries win for a repeated topic/partition.
-//
-// Epoch is -1 ("unknown leader epoch", kmsg's own default) because callers only
-// give us topic/partition/offset; sending a guessed epoch risks the broker
-// rejecting the commit with FENCED_LEADER_EPOCH.
-func toEpochOffsets(offsets []TopicPartitionOffset) map[string]map[int32]kgo.EpochOffset {
-	commits := make(map[string]map[int32]kgo.EpochOffset, len(offsets))
-	for _, o := range offsets {
-		if commits[o.Topic] == nil {
-			commits[o.Topic] = make(map[int32]kgo.EpochOffset)
-		}
-		next := kgo.EpochOffset{Epoch: -1, Offset: o.Offset + 1}
-		// Highest offset wins per partition. The documented contract is one
-		// entry per partition (the last message processed), but the natural
-		// caller — "consume a batch, process it, commit it" — passes the whole
-		// batch, and a map assignment would let whichever entry happens to come
-		// last decide. An out-of-order batch would then commit BACKWARDS and
-		// silently re-deliver every message above the losing offset.
-		if existing, ok := commits[o.Topic][o.Partition]; ok && existing.Offset >= next.Offset {
+// It returns only records for the topics THIS call asked for. Subscriptions
+// accumulate - AddConsumeTopics unions, and a subscription outlives the call
+// that added it - so a fetch legitimately carries records from topics an
+// earlier call subscribed to. Unfiltered, consume_messages(["B"]) answers with
+// topic A's records, and the caller goes on to commit offsets for a topic it
+// never asked about. Filtering is the safe half of the fix: dropping
+// subscriptions instead would fight the consumer group's own assignment
+// lifecycle.
+func collectMessages(fetches kgo.Fetches, topics []string, maxMessages int) ([]Message, outstandingBatch, int) {
+	wanted := make(map[string]struct{}, len(topics))
+	for _, topic := range topics {
+		wanted[topic] = struct{}{}
+	}
+
+	messages := make([]Message, 0, maxMessages)
+	batch := outstandingBatch{}
+	skipped := 0
+
+	iter := fetches.RecordIter()
+	for !iter.Done() && len(messages) < maxMessages {
+		rec := iter.Next()
+
+		if _, ok := wanted[rec.Topic]; !ok {
+			skipped++
 			continue
 		}
-		commits[o.Topic][o.Partition] = next
+
+		messages = append(messages, Message{
+			Topic:       rec.Topic,
+			Partition:   rec.Partition,
+			Offset:      rec.Offset,
+			LeaderEpoch: rec.LeaderEpoch,
+			Key:         string(rec.Key),
+			Value:       string(rec.Value),
+			Timestamp:   rec.Timestamp.UnixMilli(),
+		})
+
+		// Record what was handed out, so a later commit can be checked against
+		// it - both for gaps and for the leader epoch to commit.
+		if batch[rec.Topic] == nil {
+			batch[rec.Topic] = make(map[int32][]offsetEpoch)
+		}
+		batch[rec.Topic][rec.Partition] = append(batch[rec.Topic][rec.Partition], offsetEpoch{offset: rec.Offset, epoch: rec.LeaderEpoch})
 	}
-	return commits
+
+	return messages, batch, skipped
+}
+
+// planCommit decides what may actually be committed, given the batch that was
+// handed out and the offsets the caller reports as processed. It returns the
+// map kgo expects plus a truthful account of both halves.
+//
+// Two rules:
+//
+//  1. A Kafka committed offset is the NEXT offset to read, not the last one
+//     read, so the offset committed is the processed one plus 1. Committing it
+//     verbatim would replay that record forever.
+//
+//  2. Per partition it commits the highest offset whose predecessors IN THE
+//     BATCH were all processed too - not the numerically highest. Process 40
+//     and 42 while 41 fails, and committing 43 marks 41 done forever although
+//     nothing ever processed it. Everything at or above the first gap is
+//     withheld and reported, so the caller learns its progress stopped at 40
+//     instead of believing it reached 42.
+//
+// With no batch to check against (a restart, or a caller committing offsets it
+// obtained elsewhere) there is nothing to detect a gap with, so the old
+// highest-wins behaviour stands, with epoch -1 for "unknown".
+func planCommit(outstanding outstandingBatch, offsets []TopicPartitionOffset) (map[string]map[int32]kgo.EpochOffset, *CommitResult) {
+	type topicPartition struct {
+		topic     string
+		partition int32
+	}
+
+	// Group the request per partition, deduplicating repeated offsets.
+	processed := make(map[topicPartition]map[int64]bool, len(offsets))
+	order := make([]topicPartition, 0, len(offsets))
+	for _, o := range offsets {
+		key := topicPartition{o.Topic, o.Partition}
+		if processed[key] == nil {
+			processed[key] = make(map[int64]bool)
+			order = append(order, key)
+		}
+		processed[key][o.Offset] = true
+	}
+
+	commits := make(map[string]map[int32]kgo.EpochOffset, len(order))
+	result := &CommitResult{}
+
+	addCommit := func(key topicPartition, oe offsetEpoch) {
+		if commits[key.topic] == nil {
+			commits[key.topic] = make(map[int32]kgo.EpochOffset)
+		}
+		commits[key.topic][key.partition] = kgo.EpochOffset{Epoch: oe.epoch, Offset: oe.offset + 1}
+		result.Committed = append(result.Committed, CommittedOffset{
+			Topic:               key.topic,
+			Partition:           key.partition,
+			LastProcessedOffset: oe.offset,
+			CommittedOffset:     oe.offset + 1,
+			LeaderEpoch:         oe.epoch,
+		})
+	}
+
+	for _, key := range order {
+		reported := processed[key]
+		batch := outstanding[key.topic][key.partition]
+
+		if len(batch) == 0 {
+			// Nothing to check contiguity or the leader epoch against.
+			highest := int64(-1)
+			for offset := range reported {
+				if offset > highest {
+					highest = offset
+				}
+			}
+			addCommit(key, offsetEpoch{offset: highest, epoch: -1})
+			continue
+		}
+
+		// Walk the batch in order and stop at the first offset the caller did
+		// not report; that gap is the commit ceiling.
+		var highest offsetEpoch
+		committed := false
+		gap := int64(-1)
+		for _, oe := range batch {
+			if !reported[oe.offset] {
+				gap = oe.offset
+				break
+			}
+			highest = oe
+			committed = true
+		}
+		if committed {
+			addCommit(key, highest)
+		}
+
+		for offset := range reported {
+			if committed && offset <= highest.offset {
+				continue
+			}
+			reason := "not part of the outstanding batch returned by consume_messages, so it cannot be tied to this batch's progress"
+			if gap >= 0 {
+				reason = fmt.Sprintf("offset %d of this batch was not reported as processed; committing past it would permanently skip it", gap)
+			}
+			result.Withheld = append(result.Withheld, WithheldOffset{
+				Topic:     key.topic,
+				Partition: key.partition,
+				Offset:    offset,
+				Reason:    reason,
+			})
+		}
+	}
+
+	// Map iteration is randomised, so sort for a stable, diffable response.
+	sort.Slice(result.Committed, func(i, j int) bool {
+		if result.Committed[i].Topic != result.Committed[j].Topic {
+			return result.Committed[i].Topic < result.Committed[j].Topic
+		}
+		return result.Committed[i].Partition < result.Committed[j].Partition
+	})
+	sort.Slice(result.Withheld, func(i, j int) bool {
+		if result.Withheld[i].Topic != result.Withheld[j].Topic {
+			return result.Withheld[i].Topic < result.Withheld[j].Topic
+		}
+		if result.Withheld[i].Partition != result.Withheld[j].Partition {
+			return result.Withheld[i].Partition < result.Withheld[j].Partition
+		}
+		return result.Withheld[i].Offset < result.Withheld[j].Offset
+	})
+
+	return commits, result
 }
 
 // CommitOffsets synchronously commits the given offsets for the client's
 // consumer group. Each supplied offset is the offset of the LAST message the
 // caller successfully processed; the committed offset is that value plus one.
-func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffset) error {
+//
+// The returned CommitResult reports what was sent to Kafka and what was held
+// back; see planCommit. A successful commit clears the outstanding batch,
+// which is what releases consume_messages to fetch the next one.
+func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffset) (*CommitResult, error) {
 	if len(offsets) == 0 {
-		return fmt.Errorf("no offsets provided to commit")
+		return nil, fmt.Errorf("no offsets provided to commit")
+	}
+
+	c.mu.Lock()
+	// Safe to use after unlocking: outstanding is replaced, never mutated.
+	outstanding := c.outstanding
+	c.mu.Unlock()
+
+	commits, result := planCommit(outstanding, offsets)
+	if len(commits) == 0 {
+		// Every reported offset sat above a gap. Nothing goes to Kafka, and the
+		// batch stays outstanding: the caller still owes a commit, or an
+		// explicit discard_outstanding.
+		return result, nil
 	}
 
 	var rerr error
 	// Mirrors franz-go's own CommitRecords error handling: the client already
 	// retries retryable group errors, so any partition error here is fatal.
-	c.kgoClient.CommitOffsetsSync(ctx, toEpochOffsets(offsets), func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+	c.kgoClient.CommitOffsetsSync(ctx, commits, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
 			rerr = err
 			return
@@ -362,8 +648,15 @@ func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffs
 			}
 		}
 	})
+	if rerr != nil {
+		return nil, rerr
+	}
 
-	return rerr
+	c.mu.Lock()
+	c.outstanding = nil
+	c.mu.Unlock()
+
+	return result, nil
 }
 
 // ListTopics retrieves a list of topic names from the Kafka cluster.

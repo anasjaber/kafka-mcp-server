@@ -392,9 +392,17 @@ The default is `false`, which matches how this server has always behaved — it 
 
 1. Call `consume_messages` - nothing is committed.
 2. Durably process/persist the messages.
-3. Call `commit_offsets` with the `topic`, `partition` and `offset` of the last message processed per partition (all three come straight from the `consume_messages` result).
+3. Call `commit_offsets` with the `topic`, `partition` and `offset` of each message processed (all three come straight from the `consume_messages` result).
 
-The server commits `offset + 1` for each entry, since a Kafka committed offset is the next offset to read. Calling `commit_offsets` while `KAFKA_AUTO_COMMIT=true` returns an error rather than silently doing nothing.
+The server commits `offset + 1`, since a Kafka committed offset is the next offset to read. Calling `commit_offsets` while `KAFKA_AUTO_COMMIT=true` returns an error rather than silently doing nothing.
+
+Three things make the round trip safe:
+
+- **One batch at a time.** The server remembers the offsets it handed out. A second `consume_messages` fails while that batch is uncommitted, because a single consumer serves every caller and interleaved callers otherwise commit each other's progress. Pass `discard_outstanding: true` to abandon a batch deliberately.
+- **No committing past a gap.** Report 40 and 42 while 41 failed, and the server commits through 40, not through 42. Committing past 41 would mark it delivered and it would never come back. The response says what was withheld and why.
+- **Real leader epochs.** The epoch each record was fetched under is committed with it, so the broker can reject a commit for an offset that a leader change has truncated away.
+
+The `commit_offsets` response reports only what was actually sent to Kafka, so it never claims progress the group did not make.
 
 ### OAuth 2.1 Configuration (HTTP Transport Only)
 

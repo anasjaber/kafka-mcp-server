@@ -56,9 +56,10 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 	// --- consume_messages tool definition and handler ---
 	consumeTool := mcp.NewTool("consume_messages",
-		mcp.WithDescription("Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets. Offsets are committed automatically unless the server runs with KAFKA_AUTO_COMMIT=false, in which case nothing is committed here and you must call commit_offsets with the topic/partition/offset of each message you have durably processed."),
+		mcp.WithDescription("Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets. Offsets are committed automatically unless the server runs with KAFKA_AUTO_COMMIT=false, in which case nothing is committed here and you must call commit_offsets with the topic/partition/offset of each message you have durably processed. Only one batch may be outstanding at a time: while a previous batch is uncommitted this tool returns an error rather than handing out more messages."),
 		mcp.WithArray("topics", mcp.Required(), mcp.Description("Array of Kafka topic names to consume messages from. Each topic must exist in the cluster."), mcp.Items(map[string]any{"type": "string"})),
 		mcp.WithNumber("max_messages", mcp.Description("Maximum number of messages to consume across all topics (default: 10). Use higher values for bulk processing, lower values for quick sampling.")),
+		mcp.WithBoolean("discard_outstanding", mcp.Description("Abandon the previous uncommitted batch and consume anyway (default: false). Those messages are then never committed by this call, so they stay uncommitted in the group and will be redelivered from the last committed offset. Use only when you have deliberately given up on processing them.")),
 	)
 
 	s.AddTool(consumeTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) { // Use mcp.CallToolRequest, mcp.CallToolResult
@@ -66,6 +67,7 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 		
 		// Handle max_messages parameter with default
 		maxMessages := int(req.GetFloat("max_messages", 10))
+		discardOutstanding := req.GetBool("discard_outstanding", false)
 
 		// Use the topics directly since GetStringSlice returns []string
 		topics := topicsArg
@@ -74,10 +76,10 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 			return mcp.NewToolResultError("No valid topics provided."), nil // Use mcp.NewToolResultError
 		}
 
-		slog.InfoContext(ctx, "Executing consume_messages tool", "topics", topics, "maxMessages", maxMessages)
+		slog.InfoContext(ctx, "Executing consume_messages tool", "topics", topics, "maxMessages", maxMessages, "discardOutstanding", discardOutstanding)
 
 		// Call the client method
-		messages, err := kafkaClient.ConsumeMessages(ctx, topics, maxMessages)
+		messages, err := kafkaClient.ConsumeMessages(ctx, topics, maxMessages, discardOutstanding)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to consume messages", "error", err)
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to consume messages: %v", err)), nil // Use mcp.NewToolResultError
@@ -120,30 +122,23 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 		slog.InfoContext(ctx, "Executing commit_offsets tool", "partitionCount", len(offsets))
 
-		if err := kafkaClient.CommitOffsets(ctx, offsets); err != nil {
+		// The result is built from the commits that were actually sent, so it
+		// reports real progress. Deriving it from the caller's input instead
+		// claimed every entry was committed: inputs 99 and 10 on one partition
+		// reported "committed 100 and 11" when only 100 ever reached Kafka.
+		result, err := kafkaClient.CommitOffsets(ctx, offsets)
+		if err != nil {
 			slog.ErrorContext(ctx, "Failed to commit offsets", "error", err)
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to commit offsets: %v", err)), nil
 		}
 
-		// Report the offsets that were actually committed (last processed + 1),
-		// so the caller can see the next offset it will read.
-		committed := make([]map[string]any, 0, len(offsets))
-		for _, o := range offsets {
-			committed = append(committed, map[string]any{
-				"topic":                 o.Topic,
-				"partition":             o.Partition,
-				"last_processed_offset": o.Offset,
-				"committed_offset":      o.Offset + 1,
-			})
-		}
-
-		jsonData, marshalErr := json.MarshalIndent(committed, "", "  ")
+		jsonData, marshalErr := json.MarshalIndent(result, "", "  ")
 		if marshalErr != nil {
 			slog.ErrorContext(ctx, "Failed to marshal committed offsets to JSON", "error", marshalErr)
 			return mcp.NewToolResultError("Internal server error: failed to marshal results"), nil
 		}
 
-		slog.InfoContext(ctx, "Successfully committed offsets", "partitionCount", len(offsets))
+		slog.InfoContext(ctx, "Finished committing offsets", "committedPartitions", len(result.Committed), "withheldOffsets", len(result.Withheld))
 		return mcp.NewToolResultText(string(jsonData)), nil
 	})
 

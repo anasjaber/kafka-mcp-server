@@ -29,6 +29,16 @@ Consumes messages from one or more Kafka topics in a single batch operation. Use
 
 Nothing is committed here by default (`KAFKA_AUTO_COMMIT=false`): the caller must call [`commit_offsets`](#commit_offsets) once the messages are durably processed. Only when the server runs with `KAFKA_AUTO_COMMIT=true` are offsets committed automatically at poll time.
 
+**One batch at a time.** The server records the offsets it handed out and refuses a second `consume_messages` while that batch is still uncommitted:
+
+```
+2 message(s) from an earlier consume_messages are still outstanding: customer-events[0] offsets 1042-1043. Commit them with commit_offsets first, or pass discard_outstanding=true to abandon that batch and consume anyway
+```
+
+There is one consumer behind this server, so without that guard two callers interleave on it and each one's commit silently advances the other's progress. Pass `discard_outstanding: true` to give up on the previous batch deliberately; those messages are then never committed and stay pending in the group.
+
+Only records for the topics **this** call asked for are returned. Topic subscriptions accumulate for the life of the server, so a fetch can carry records from a topic an earlier call subscribed to; they are filtered out rather than handed back.
+
 **Sample Prompt:**
 > "Retrieve the latest messages from the customer-events topic so I can see recent customer activity."
 
@@ -36,7 +46,8 @@ Nothing is committed here by default (`KAFKA_AUTO_COMMIT=false`): the caller mus
 ```json
 {
   "topics": ["customer-events"],
-  "max_messages": 5
+  "max_messages": 5,
+  "discard_outstanding": false
 }
 ```
 
@@ -47,6 +58,7 @@ Nothing is committed here by default (`KAFKA_AUTO_COMMIT=false`): the caller mus
     "topic": "customer-events",
     "partition": 0,
     "offset": 1042,
+    "leader_epoch": 7,
     "timestamp": 1650123456789,
     "key": "customer-123",
     "value": "{\"customer_id\":\"123\",\"action\":\"login\",\"timestamp\":\"2023-04-16T12:34:56Z\"}"
@@ -55,11 +67,17 @@ Nothing is committed here by default (`KAFKA_AUTO_COMMIT=false`): the caller mus
 ]
 ```
 
+`leader_epoch` is the leader epoch the record was fetched under. The server commits it back for you; you do not need to pass it anywhere.
+
 ## commit_offsets
 
 Commits consumer group offsets for messages returned by `consume_messages`, so they are not re-delivered. Only usable when the server runs with `KAFKA_AUTO_COMMIT=false`; otherwise offsets are already committed at poll time and this tool returns an error.
 
-For each entry pass the offset of the **last message you successfully processed** on that topic/partition. The server commits that offset **plus one**, because a Kafka committed offset means "the next offset to read". Call this only after the messages are durably processed - that is what makes delivery at-least-once.
+Pass every offset you processed from the batch. The server commits the last one **plus one**, because a Kafka committed offset means "the next offset to read". Call this only after the messages are durably processed - that is what makes delivery at-least-once. A successful commit clears the outstanding batch, which is what releases `consume_messages` to fetch the next one.
+
+**Gaps are not committed past.** The server checks what you report against the batch it handed out and commits the highest offset whose predecessors in that batch were *also* processed. If you processed 40 and 42 but 41 failed, committing 43 would tell Kafka that 41 is done and it would never be redelivered. Instead it commits 41 (i.e. through offset 40) and reports 42 as withheld.
+
+Offsets above 2^53 are rejected: MCP arguments decode through `float64`, where such values can no longer be represented exactly, so the number that arrived may not be the one you sent.
 
 **Sample Prompt:**
 > "I have stored all the customer-events messages, commit the offsets so they aren't redelivered."
@@ -68,22 +86,36 @@ For each entry pass the offset of the **last message you successfully processed*
 ```json
 {
   "offsets": [
-    { "topic": "customer-events", "partition": 0, "offset": 1042 }
+    { "topic": "customer-events", "partition": 0, "offset": 1042 },
+    { "topic": "customer-events", "partition": 0, "offset": 1044 }
   ]
 }
 ```
 
-**Response:**
+**Response** (offset 1043 was handed out but not reported as processed):
 ```json
-[
-  {
-    "topic": "customer-events",
-    "partition": 0,
-    "last_processed_offset": 1042,
-    "committed_offset": 1043
-  }
-]
+{
+  "committed": [
+    {
+      "topic": "customer-events",
+      "partition": 0,
+      "last_processed_offset": 1042,
+      "committed_offset": 1043,
+      "leader_epoch": 7
+    }
+  ],
+  "withheld": [
+    {
+      "topic": "customer-events",
+      "partition": 0,
+      "offset": 1044,
+      "reason": "offset 1043 of this batch was not reported as processed; committing past it would permanently skip it"
+    }
+  ]
+}
 ```
+
+`committed` lists exactly what was sent to Kafka, never a replay of your input, so it cannot report progress that was not made. `withheld` is absent when everything was committed.
 
 ## list_brokers
 
