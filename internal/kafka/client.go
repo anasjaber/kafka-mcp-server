@@ -245,8 +245,16 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 
 	slog.InfoContext(ctx, "Polling for messages", "topics", topics, "maxMessages", maxMessages)
 
-	// Poll for fetches.
-	fetches := c.kgoClient.PollFetches(ctx)
+	// Poll AT MOST maxMessages records. `PollFetches` is `PollRecords(ctx, 0)`,
+	// i.e. unbounded: it drains every buffered record, and the truncation loop
+	// below then discards the surplus. Those discarded records are already
+	// consumed as far as the client is concerned, so the next call resumes
+	// past them — and committing the last RETURNED offset permanently skips
+	// every record that was dropped. Fetch 0..99, return 0..9, commit 9, and
+	// 10..99 are gone. That defeats at-least-once delivery, which is the entire
+	// reason manual commits exist. Bounding the poll leaves the surplus
+	// buffered for the next call instead.
+	fetches := c.kgoClient.PollRecords(ctx, maxMessages)
 	if fetches.IsClientClosed() {
 		return nil, fmt.Errorf("kafka client is closed")
 	}
@@ -278,10 +286,10 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	slog.InfoContext(ctx, "Finished polling", "messagesConsumed", len(consumedMessages))
 
 	// Note: Committing offsets is crucial for consumer groups.
-	// With KAFKA_AUTO_COMMIT=true (the default) kgo commits offsets on its own.
-	// With KAFKA_AUTO_COMMIT=false nothing is committed here: the caller must
-	// process the messages and then call CommitOffsets, which is what makes
-	// at-least-once delivery possible.
+	// With KAFKA_AUTO_COMMIT=false (the DEFAULT) nothing is committed here: the
+	// caller must process the messages and then call CommitOffsets, which is
+	// what makes at-least-once delivery possible.
+	// With KAFKA_AUTO_COMMIT=true kgo commits offsets on its own at poll time.
 
 	return consumedMessages, nil
 }
