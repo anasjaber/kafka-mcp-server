@@ -117,6 +117,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err := os.Unsetenv("KAFKA_TLS_INSECURE_SKIP_VERIFY"); err != nil {
 		t.Logf("Failed to unset KAFKA_TLS_INSECURE_SKIP_VERIFY: %v", err)
 	}
+	if err := os.Unsetenv("KAFKA_AUTO_COMMIT"); err != nil {
+		t.Logf("Failed to unset KAFKA_AUTO_COMMIT: %v", err)
+	}
 
 	cfg := LoadConfig()
 
@@ -149,6 +152,42 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.OAuthProvider != "okta" {
 		t.Errorf("Expected default OAuthProvider okta, got %s", cfg.OAuthProvider)
+	}
+	if !cfg.KafkaAutoCommit {
+		t.Errorf("Expected default KafkaAutoCommit true, got %v", cfg.KafkaAutoCommit)
+	}
+}
+
+// TestLoadConfig_AutoCommit pins the default to true: manual commit mode must
+// be opted into explicitly, and a typo must not silently disable committing.
+func TestLoadConfig_AutoCommit(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		set      bool
+		expected bool
+	}{
+		{name: "Unset defaults to true", set: false, expected: true},
+		{name: "Explicit false", value: "false", set: true, expected: false},
+		{name: "Explicit true", value: "true", set: true, expected: true},
+		{name: "Zero means false", value: "0", set: true, expected: false},
+		{name: "Invalid value falls back to true", value: "maybe", set: true, expected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			os.Clearenv()
+			defer os.Clearenv()
+			if tt.set {
+				_ = os.Setenv("KAFKA_AUTO_COMMIT", tt.value)
+			}
+
+			cfg := LoadConfig()
+
+			if cfg.KafkaAutoCommit != tt.expected {
+				t.Errorf("Expected KafkaAutoCommit %v, got %v", tt.expected, cfg.KafkaAutoCommit)
+			}
+		})
 	}
 }
 

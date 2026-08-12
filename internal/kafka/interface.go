@@ -15,6 +15,10 @@ type KafkaClient interface {
 	// It returns a slice of consumed messages or an error.
 	ConsumeMessages(ctx context.Context, topics []string, maxMessages int) ([]Message, error)
 
+	// CommitOffsets commits the given offsets for the client's consumer group.
+	// Each offset is the last successfully processed one; offset+1 is committed.
+	CommitOffsets(ctx context.Context, offsets []TopicPartitionOffset) error
+
 	// ListTopics retrieves a list of topic names from the Kafka cluster.
 	ListTopics(ctx context.Context) ([]string, error)
 

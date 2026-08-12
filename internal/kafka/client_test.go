@@ -90,6 +90,8 @@ func getTestConfig() config.Config {
 	return config.Config{
 		KafkaBrokers:  testKafkaBrokers,
 		KafkaClientID: "test-mcp-client",
+		// Manual commits, so TestProduceConsume_RoundTrip can commit explicitly.
+		KafkaAutoCommit: false,
 		// Add SASL/TLS config here if testing those features
 	}
 }
@@ -149,9 +151,73 @@ func TestProduceConsume_RoundTrip(t *testing.T) {
 	assert.True(t, consumedMsg.Offset >= 0, "Offset should be non-negative")
 	assert.True(t, consumedMsg.Timestamp > 0, "Timestamp should be positive")
 
-	// Optional: Commit offsets if auto-commit is disabled (it is in NewClient)
-	err = client.kgoClient.CommitUncommittedOffsets(ctx)
+	// Auto-commit is off for this config, so commit the processed offset explicitly.
+	err = client.CommitOffsets(ctx, []TopicPartitionOffset{{
+		Topic:     consumedMsg.Topic,
+		Partition: consumedMsg.Partition,
+		Offset:    consumedMsg.Offset,
+	}})
 	assert.NoError(t, err, "Committing offsets should succeed")
+}
+
+// TestToEpochOffsets guards the off-by-one that makes manual commits correct:
+// a committed offset is the NEXT offset to read, so the last processed offset
+// must be advanced by one.
+func TestToEpochOffsets(t *testing.T) {
+	tests := []struct {
+		name     string
+		offsets  []TopicPartitionOffset
+		expected map[string]map[int32]kgo.EpochOffset
+	}{
+		{
+			name:    "commits last processed offset plus one",
+			offsets: []TopicPartitionOffset{{Topic: "orders", Partition: 3, Offset: 41}},
+			expected: map[string]map[int32]kgo.EpochOffset{
+				"orders": {3: {Epoch: -1, Offset: 42}},
+			},
+		},
+		{
+			name:    "offset zero commits one",
+			offsets: []TopicPartitionOffset{{Topic: "orders", Partition: 0, Offset: 0}},
+			expected: map[string]map[int32]kgo.EpochOffset{
+				"orders": {0: {Epoch: -1, Offset: 1}},
+			},
+		},
+		{
+			name: "groups multiple topics and partitions",
+			offsets: []TopicPartitionOffset{
+				{Topic: "orders", Partition: 0, Offset: 10},
+				{Topic: "orders", Partition: 1, Offset: 20},
+				{Topic: "events", Partition: 0, Offset: 5},
+			},
+			expected: map[string]map[int32]kgo.EpochOffset{
+				"orders": {0: {Epoch: -1, Offset: 11}, 1: {Epoch: -1, Offset: 21}},
+				"events": {0: {Epoch: -1, Offset: 6}},
+			},
+		},
+		{
+			name: "later entry wins for a repeated partition",
+			offsets: []TopicPartitionOffset{
+				{Topic: "orders", Partition: 0, Offset: 10},
+				{Topic: "orders", Partition: 0, Offset: 99},
+			},
+			expected: map[string]map[int32]kgo.EpochOffset{
+				"orders": {0: {Epoch: -1, Offset: 100}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, toEpochOffsets(tt.offsets))
+		})
+	}
+}
+
+func TestCommitOffsets_NoOffsets(t *testing.T) {
+	client := &Client{}
+	err := client.CommitOffsets(context.Background(), nil)
+	assert.Error(t, err, "Committing an empty offset list should fail before touching the client")
 }
 
 func TestListTopics(t *testing.T) {

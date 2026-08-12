@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server" // Import directly without alias
@@ -55,7 +56,7 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 	// --- consume_messages tool definition and handler ---
 	consumeTool := mcp.NewTool("consume_messages",
-		mcp.WithDescription("Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets."),
+		mcp.WithDescription("Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets. Offsets are committed automatically unless the server runs with KAFKA_AUTO_COMMIT=false, in which case nothing is committed here and you must call commit_offsets with the topic/partition/offset of each message you have durably processed."),
 		mcp.WithArray("topics", mcp.Required(), mcp.Description("Array of Kafka topic names to consume messages from. Each topic must exist in the cluster."), mcp.Items(map[string]any{"type": "string"})),
 		mcp.WithNumber("max_messages", mcp.Description("Maximum number of messages to consume across all topics (default: 10). Use higher values for bulk processing, lower values for quick sampling.")),
 	)
@@ -93,6 +94,57 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 		// Return JSON as text
 		return mcp.NewToolResultText(string(jsonData)), nil // Use mcp.NewToolResultText
+	})
+
+	// --- commit_offsets tool definition and handler ---
+	commitOffsetsTool := mcp.NewTool("commit_offsets",
+		mcp.WithDescription("Commits consumer group offsets for messages returned by consume_messages, so they are not re-delivered. Only usable when the server runs with KAFKA_AUTO_COMMIT=false; otherwise offsets are already committed at poll time and this tool returns an error. For each entry pass the offset of the LAST message you successfully processed on that topic/partition: the server commits that offset plus one, because a Kafka committed offset means 'the next offset to read'. Call this only after the messages are durably processed - that is what makes delivery at-least-once."),
+		mcp.WithArray("offsets", mcp.Required(), mcp.Description("Array of offsets to commit. Each element is an object with 'topic' (string), 'partition' (number) and 'offset' (number, the last processed offset on that partition, taken straight from a consume_messages result)."),
+			mcp.Items(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"topic":     map[string]any{"type": "string", "description": "Kafka topic name."},
+					"partition": map[string]any{"type": "number", "description": "Partition ID."},
+					"offset":    map[string]any{"type": "number", "description": "Offset of the last successfully processed message on this partition."},
+				},
+				"required": []string{"topic", "partition", "offset"},
+			})),
+	)
+
+	s.AddTool(commitOffsetsTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		offsets, err := parseCommitOffsets(cfg, req.GetArguments())
+		if err != nil {
+			slog.ErrorContext(ctx, "Rejected commit_offsets request", "error", err)
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		slog.InfoContext(ctx, "Executing commit_offsets tool", "partitionCount", len(offsets))
+
+		if err := kafkaClient.CommitOffsets(ctx, offsets); err != nil {
+			slog.ErrorContext(ctx, "Failed to commit offsets", "error", err)
+			return mcp.NewToolResultError(fmt.Sprintf("Failed to commit offsets: %v", err)), nil
+		}
+
+		// Report the offsets that were actually committed (last processed + 1),
+		// so the caller can see the next offset it will read.
+		committed := make([]map[string]any, 0, len(offsets))
+		for _, o := range offsets {
+			committed = append(committed, map[string]any{
+				"topic":                 o.Topic,
+				"partition":             o.Partition,
+				"last_processed_offset": o.Offset,
+				"committed_offset":      o.Offset + 1,
+			})
+		}
+
+		jsonData, marshalErr := json.MarshalIndent(committed, "", "  ")
+		if marshalErr != nil {
+			slog.ErrorContext(ctx, "Failed to marshal committed offsets to JSON", "error", marshalErr)
+			return mcp.NewToolResultError("Internal server error: failed to marshal results"), nil
+		}
+
+		slog.InfoContext(ctx, "Successfully committed offsets", "partitionCount", len(offsets))
+		return mcp.NewToolResultText(string(jsonData)), nil
 	})
 
 	// --- NEW: List Brokers Tool ---
@@ -371,4 +423,70 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 	})
 
 	// TODO: Add admin tools (create_topic, delete_topic, etc.)
+}
+
+// parseCommitOffsets validates the arguments of the commit_offsets tool.
+//
+// It rejects the call outright when the server is running with auto-commit on:
+// a caller that manually commits while kgo is also committing at poll time has
+// a correctness bug, and silently succeeding would hide it.
+func parseCommitOffsets(cfg config.Config, args map[string]any) ([]kafka.TopicPartitionOffset, error) {
+	if cfg.KafkaAutoCommit {
+		return nil, fmt.Errorf("commit_offsets is unavailable: the server runs with KAFKA_AUTO_COMMIT=true, so offsets are already committed when messages are polled. Restart the server with KAFKA_AUTO_COMMIT=false to take manual control of commits")
+	}
+
+	raw, ok := args["offsets"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("missing or invalid required parameter: offsets (array of {topic, partition, offset})")
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("parameter 'offsets' must contain at least one entry")
+	}
+
+	offsets := make([]kafka.TopicPartitionOffset, 0, len(raw))
+	for i, item := range raw {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("offsets[%d] must be an object with 'topic', 'partition' and 'offset'", i)
+		}
+
+		topic, ok := entry["topic"].(string)
+		if !ok || topic == "" {
+			return nil, fmt.Errorf("offsets[%d].topic must be a non-empty string", i)
+		}
+
+		partition, err := wholeNumber(entry["partition"])
+		if err != nil || partition < 0 || partition > math.MaxInt32 {
+			return nil, fmt.Errorf("offsets[%d].partition must be a non-negative whole number", i)
+		}
+
+		offset, err := wholeNumber(entry["offset"])
+		if err != nil || offset < 0 {
+			return nil, fmt.Errorf("offsets[%d].offset must be a non-negative whole number", i)
+		}
+
+		offsets = append(offsets, kafka.TopicPartitionOffset{
+			Topic:     topic,
+			Partition: int32(partition),
+			Offset:    offset,
+		})
+	}
+
+	return offsets, nil
+}
+
+// wholeNumber extracts an integer from a JSON number (always a float64 once
+// decoded), rejecting fractional values that would silently truncate.
+func wholeNumber(v any) (int64, error) {
+	f, ok := v.(float64)
+	if !ok {
+		return 0, fmt.Errorf("not a number")
+	}
+	// Trunc rejects fractions and NaN; the magnitude bound rejects infinities and
+	// values that would overflow the int64 conversion. MaxInt64 rounds up to 2^63
+	// as a float64, so the comparison has to be >=, not >.
+	if f != math.Trunc(f) || math.Abs(f) >= math.MaxInt64 {
+		return 0, fmt.Errorf("not a whole number")
+	}
+	return int64(f), nil
 }

@@ -23,6 +23,13 @@ type Config struct {
 	TLSInsecureSkipVerify bool // Whether to skip TLS certificate verification (use with caution!)
 	// TODO: Add paths for CA cert, client cert, client key if needed
 
+	// Consumer Configuration
+	// KafkaAutoCommit controls whether consumed offsets are committed automatically
+	// at poll time (true, default) or only when the caller invokes the commit_offsets
+	// tool (false). Set to false for at-least-once delivery, where the caller must
+	// durably process messages before committing.
+	KafkaAutoCommit bool
+
 	// HTTP Server Configuration
 	HTTPPort int // HTTP server port (default: 8080)
 
@@ -60,6 +67,16 @@ func LoadConfig() Config {
 
 	tlsEnable, _ := strconv.ParseBool(tlsEnableStr)
 	tlsInsecureSkipVerify, _ := strconv.ParseBool(tlsInsecureSkipVerifyStr)
+
+	// Consumer Env Vars.
+	// Defaults to true so existing deployments keep the auto-commit behaviour they
+	// have today; an unparseable value must not silently switch to manual commits.
+	autoCommitStr := getEnv("KAFKA_AUTO_COMMIT", "true")
+	kafkaAutoCommit, err := strconv.ParseBool(autoCommitStr)
+	if err != nil {
+		slog.Warn("Invalid KAFKA_AUTO_COMMIT value, using default true", "value", autoCommitStr)
+		kafkaAutoCommit = true
+	}
 
 	// HTTP Port
 	httpPortStr := getEnv("MCP_HTTP_PORT", "8080")
@@ -101,6 +118,8 @@ func LoadConfig() Config {
 
 		TLSEnable:            tlsEnable,
 		TLSInsecureSkipVerify: tlsInsecureSkipVerify,
+
+		KafkaAutoCommit: kafkaAutoCommit,
 
 		HTTPPort: httpPort,
 

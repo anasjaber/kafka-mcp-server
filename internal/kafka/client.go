@@ -27,6 +27,14 @@ type Message struct {
 	Timestamp int64  `json:"timestamp"` // Unix milliseconds
 }
 
+// TopicPartitionOffset identifies the offset of the last successfully processed
+// message on a topic partition. See Client.CommitOffsets for the "+1" semantics.
+type TopicPartitionOffset struct {
+	Topic     string `json:"topic"`
+	Partition int32  `json:"partition"`
+	Offset    int64  `json:"offset"`
+}
+
 // TopicMetadata holds detailed information about a topic.
 type TopicMetadata struct {
 	TopicName    string              `json:"topic_name"`
@@ -133,8 +141,14 @@ func NewClient(cfg config.Config) (*Client, error) {
 		// Add consumer group if specified (needed for ConsumeMessages)
 		// TODO: Make group ID configurable? For now, use client ID.
 		kgo.ConsumerGroup(cfg.KafkaClientID),
-		kgo.ConsumeTopics(),     // Initialize with empty topics, will be added in ConsumeMessages
-		kgo.DisableAutoCommit(), // Recommend disabling auto-commit for MCP tools
+		kgo.ConsumeTopics(), // Initialize with empty topics, will be added in ConsumeMessages
+	}
+
+	// When auto-commit is off the caller owns commits and must invoke the
+	// commit_offsets tool after it has durably processed the messages.
+	if !cfg.KafkaAutoCommit {
+		opts = append(opts, kgo.DisableAutoCommit())
+		slog.Info("Kafka auto-commit disabled; offsets must be committed via the commit_offsets tool")
 	}
 
 	// --- TLS Configuration ---
@@ -264,12 +278,62 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	slog.InfoContext(ctx, "Finished polling", "messagesConsumed", len(consumedMessages))
 
 	// Note: Committing offsets is crucial for consumer groups.
-	// kgo.Client handles auto-committing by default if group ID is set at init.
-	// If manual commit is needed (e.g., after processing), use:
-	// err := c.kgoClient.CommitRecords(ctx, fetches.Records()...)
-	// Handle commit error appropriately.
+	// With KAFKA_AUTO_COMMIT=true (the default) kgo commits offsets on its own.
+	// With KAFKA_AUTO_COMMIT=false nothing is committed here: the caller must
+	// process the messages and then call CommitOffsets, which is what makes
+	// at-least-once delivery possible.
 
 	return consumedMessages, nil
+}
+
+// toEpochOffsets converts last-processed offsets into the map kgo expects,
+// advancing each offset by one.
+//
+// A Kafka committed offset is the NEXT offset to read, not the last one read,
+// so committing the offset of the last processed record verbatim would replay
+// that record forever. Later entries win for a repeated topic/partition.
+//
+// Epoch is -1 ("unknown leader epoch", kmsg's own default) because callers only
+// give us topic/partition/offset; sending a guessed epoch risks the broker
+// rejecting the commit with FENCED_LEADER_EPOCH.
+func toEpochOffsets(offsets []TopicPartitionOffset) map[string]map[int32]kgo.EpochOffset {
+	commits := make(map[string]map[int32]kgo.EpochOffset, len(offsets))
+	for _, o := range offsets {
+		if commits[o.Topic] == nil {
+			commits[o.Topic] = make(map[int32]kgo.EpochOffset)
+		}
+		commits[o.Topic][o.Partition] = kgo.EpochOffset{Epoch: -1, Offset: o.Offset + 1}
+	}
+	return commits
+}
+
+// CommitOffsets synchronously commits the given offsets for the client's
+// consumer group. Each supplied offset is the offset of the LAST message the
+// caller successfully processed; the committed offset is that value plus one.
+func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffset) error {
+	if len(offsets) == 0 {
+		return fmt.Errorf("no offsets provided to commit")
+	}
+
+	var rerr error
+	// Mirrors franz-go's own CommitRecords error handling: the client already
+	// retries retryable group errors, so any partition error here is fatal.
+	c.kgoClient.CommitOffsetsSync(ctx, toEpochOffsets(offsets), func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+		if err != nil {
+			rerr = err
+			return
+		}
+		for _, topic := range resp.Topics {
+			for _, partition := range topic.Partitions {
+				if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
+					rerr = fmt.Errorf("commit failed for topic %q partition %d: %w", topic.Topic, partition.Partition, err)
+					return
+				}
+			}
+		}
+	})
+
+	return rerr
 }
 
 // ListTopics retrieves a list of topic names from the Kafka cluster.

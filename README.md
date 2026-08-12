@@ -284,6 +284,7 @@ The server exposes the following tools for Kafka interaction. For detailed docum
 
 - **produce_message**: Produces messages to Kafka topics
 - **consume_messages**: Consumes messages from Kafka topics in batch operations
+- **commit_offsets**: Commits consumer group offsets after messages have been processed (manual-commit mode only)
 - **list_brokers**: Lists all configured Kafka broker addresses
 - **describe_topic**: Provides comprehensive metadata for specific topics
 - **list_consumer_groups**: Enumerates all consumer groups in the cluster
@@ -371,6 +372,19 @@ The server can be configured using the following environment variables:
 | `KAFKA_SASL_PASSWORD` | Password for SASL authentication | `""` |
 | `KAFKA_TLS_ENABLE` | Enable TLS for Kafka connection (`true` or `false`) | `false` |
 | `KAFKA_TLS_INSECURE_SKIP_VERIFY` | Skip TLS certificate verification (`true` or `false`) | `false` |
+| `KAFKA_AUTO_COMMIT` | Commit consumed offsets automatically at poll time (`true` or `false`). Set to `false` for at-least-once delivery, where the caller commits with the `commit_offsets` tool after processing | `true` |
+
+### At-least-once delivery
+
+By default (`KAFKA_AUTO_COMMIT=true`) offsets are committed when messages are polled, so a message is considered delivered before the caller has done anything with it: if downstream processing fails, that message is gone.
+
+Set `KAFKA_AUTO_COMMIT=false` to take control of commits:
+
+1. Call `consume_messages` - nothing is committed.
+2. Durably process/persist the messages.
+3. Call `commit_offsets` with the `topic`, `partition` and `offset` of the last message processed per partition (all three come straight from the `consume_messages` result).
+
+The server commits `offset + 1` for each entry, since a Kafka committed offset is the next offset to read. Calling `commit_offsets` while `KAFKA_AUTO_COMMIT=true` returns an error rather than silently doing nothing.
 
 ### OAuth 2.1 Configuration (HTTP Transport Only)
 

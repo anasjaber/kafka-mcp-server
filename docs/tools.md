@@ -27,6 +27,8 @@ Produces a single message to a specified Kafka topic. Use this tool when you nee
 
 Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets.
 
+Offsets are committed automatically unless the server runs with `KAFKA_AUTO_COMMIT=false`, in which case nothing is committed here and the caller must call [`commit_offsets`](#commit_offsets) once the messages are durably processed.
+
 **Sample Prompt:**
 > "Retrieve the latest messages from the customer-events topic so I can see recent customer activity."
 
@@ -50,6 +52,36 @@ Consumes messages from one or more Kafka topics in a single batch operation. Use
     "value": "{\"customer_id\":\"123\",\"action\":\"login\",\"timestamp\":\"2023-04-16T12:34:56Z\"}"
   },
   // Additional messages...
+]
+```
+
+## commit_offsets
+
+Commits consumer group offsets for messages returned by `consume_messages`, so they are not re-delivered. Only usable when the server runs with `KAFKA_AUTO_COMMIT=false`; otherwise offsets are already committed at poll time and this tool returns an error.
+
+For each entry pass the offset of the **last message you successfully processed** on that topic/partition. The server commits that offset **plus one**, because a Kafka committed offset means "the next offset to read". Call this only after the messages are durably processed - that is what makes delivery at-least-once.
+
+**Sample Prompt:**
+> "I have stored all the customer-events messages, commit the offsets so they aren't redelivered."
+
+**Example:**
+```json
+{
+  "offsets": [
+    { "topic": "customer-events", "partition": 0, "offset": 1042 }
+  ]
+}
+```
+
+**Response:**
+```json
+[
+  {
+    "topic": "customer-events",
+    "partition": 0,
+    "last_processed_offset": 1042,
+    "committed_offset": 1043
+  }
 ]
 ```
 
