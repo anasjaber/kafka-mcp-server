@@ -196,10 +196,25 @@ func TestToEpochOffsets(t *testing.T) {
 			},
 		},
 		{
-			name: "later entry wins for a repeated partition",
+			name: "highest offset wins for a repeated partition",
 			offsets: []TopicPartitionOffset{
 				{Topic: "orders", Partition: 0, Offset: 10},
 				{Topic: "orders", Partition: 0, Offset: 99},
+			},
+			expected: map[string]map[int32]kgo.EpochOffset{
+				"orders": {0: {Epoch: -1, Offset: 100}},
+			},
+		},
+		{
+			// The discriminating case: a plain map assignment would let the
+			// LAST entry win and commit 11, silently rewinding the group and
+			// re-delivering offsets 11..99. Callers that pass a whole consumed
+			// batch have no guaranteed ordering, so this is the realistic shape.
+			name: "out-of-order batch never commits backwards",
+			offsets: []TopicPartitionOffset{
+				{Topic: "orders", Partition: 0, Offset: 99},
+				{Topic: "orders", Partition: 0, Offset: 10},
+				{Topic: "orders", Partition: 0, Offset: 55},
 			},
 			expected: map[string]map[int32]kgo.EpochOffset{
 				"orders": {0: {Epoch: -1, Offset: 100}},

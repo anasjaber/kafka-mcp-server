@@ -302,7 +302,17 @@ func toEpochOffsets(offsets []TopicPartitionOffset) map[string]map[int32]kgo.Epo
 		if commits[o.Topic] == nil {
 			commits[o.Topic] = make(map[int32]kgo.EpochOffset)
 		}
-		commits[o.Topic][o.Partition] = kgo.EpochOffset{Epoch: -1, Offset: o.Offset + 1}
+		next := kgo.EpochOffset{Epoch: -1, Offset: o.Offset + 1}
+		// Highest offset wins per partition. The documented contract is one
+		// entry per partition (the last message processed), but the natural
+		// caller — "consume a batch, process it, commit it" — passes the whole
+		// batch, and a map assignment would let whichever entry happens to come
+		// last decide. An out-of-order batch would then commit BACKWARDS and
+		// silently re-deliver every message above the losing offset.
+		if existing, ok := commits[o.Topic][o.Partition]; ok && existing.Offset >= next.Offset {
+			continue
+		}
+		commits[o.Topic][o.Partition] = next
 	}
 	return commits
 }
