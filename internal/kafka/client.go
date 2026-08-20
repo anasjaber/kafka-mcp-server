@@ -205,20 +205,71 @@ type Client struct {
 // instead of blocking or queueing: a caller whose batch is still outstanding
 // needs to be told, not quietly served a batch whose offsets it can no longer
 // commit independently.
-func (c *Client) beginBatch(discardOutstanding bool) error {
+//
+// It returns the batch it discarded, if any, so the caller can rewind to it.
+func (c *Client) beginBatch(discardOutstanding bool) (outstandingBatch, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.consuming {
-		return fmt.Errorf("another consume_messages call is already in flight on this server; wait for it to return, then commit or discard its batch")
+		return nil, fmt.Errorf("another consume_messages call is already in flight on this server; wait for it to return, then commit or discard its batch")
 	}
 	if len(c.outstanding) > 0 && !discardOutstanding {
-		return fmt.Errorf("%s. Commit them with commit_offsets first, or pass discard_outstanding=true to abandon that batch and consume anyway", describeBatch(c.outstanding))
+		return nil, fmt.Errorf("%s. Commit them with commit_offsets first, or pass discard_outstanding=true to abandon that batch and consume anyway", describeBatch(c.outstanding))
 	}
 
+	discarded := c.outstanding
 	c.outstanding = nil
 	c.consuming = true
-	return nil
+	return discarded, nil
+}
+
+// rewindOffsets is where a discarded batch has to resume from: the LOWEST
+// offset handed out per partition, which is the first record the caller never
+// confirmed processing.
+//
+// endBatch sorts each partition ascending, so element zero is that offset. The
+// leader epoch is carried with it, so a leader change since the fetch is
+// detected rather than silently honoured against a truncated log.
+func rewindOffsets(batch outstandingBatch) map[string]map[int32]kgo.EpochOffset {
+	out := make(map[string]map[int32]kgo.EpochOffset, len(batch))
+	for topic, partitions := range batch {
+		for partition, offsets := range partitions {
+			if len(offsets) == 0 {
+				continue
+			}
+			first := offsets[0]
+			if out[topic] == nil {
+				out[topic] = make(map[int32]kgo.EpochOffset)
+			}
+			out[topic][partition] = kgo.EpochOffset{Epoch: first.epoch, Offset: first.offset}
+		}
+	}
+	return out
+}
+
+// rewind moves the consumer back to the start of a batch the caller abandoned.
+//
+// WHY THIS IS NEEDED: forgetting the batch is not the same as undoing it.
+// Nothing was committed, so a NEW client would resume from the last commit and
+// see those records again - but this client's own position has already moved
+// past them, and it keeps that position for as long as the process lives. The
+// server is pooled and long-lived, so "discard and consume again" returned the
+// NEXT messages, quietly stepping over the ones that failed. Only a process
+// restart recovered them.
+//
+// Single-consumer deployments are the case this serves. SetOffsets applies to
+// the partitions this member currently owns; a rebalance can override it, so
+// with several members sharing the group a discarded batch may still be
+// redelivered by whoever ends up owning the partition instead.
+func (c *Client) rewind(ctx context.Context, batch outstandingBatch) {
+	offsets := rewindOffsets(batch)
+	if len(offsets) == 0 {
+		return
+	}
+	c.kgoClient.SetOffsets(offsets)
+	slog.InfoContext(ctx, "Rewound to the start of the discarded batch; those messages will be redelivered",
+		"partitions", len(offsets))
 }
 
 // endBatch publishes the batch just handed to the caller and releases the
@@ -401,8 +452,14 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// Note: This function assumes the kgo.Client was already configured with
 	// kgo.ConsumerGroup(...) during its creation in NewClient.
 
-	if err := c.beginBatch(discardOutstanding); err != nil {
+	discarded, err := c.beginBatch(discardOutstanding)
+	if err != nil {
 		return nil, err
+	}
+	// Before the subscription and the poll: the position has to be back at the
+	// abandoned records for this call's fetch to return them.
+	if len(discarded) > 0 {
+		c.rewind(ctx, discarded)
 	}
 	batch := outstandingBatch{}
 	// Deferred so every path - including the early error returns below -
