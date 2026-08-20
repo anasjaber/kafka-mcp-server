@@ -491,7 +491,7 @@ func TestBeginBatch_RejectsSecondConsumeWhileOutstanding(t *testing.T) {
 		offsetEpoch{offset: 41, epoch: 1},
 	)}
 
-	_, err := client.beginBatch(false)
+	err := client.beginBatch(false)
 
 	require.Error(t, err, "a second consume must fail loudly while a batch is outstanding")
 	assert.Contains(t, err.Error(), "commit_offsets", "the error must tell the caller how to proceed")
@@ -506,9 +506,7 @@ func TestBeginBatch_RejectsSecondConsumeWhileOutstanding(t *testing.T) {
 func TestBeginBatch_DiscardOverridesOutstanding(t *testing.T) {
 	client := &Client{outstanding: batchOf("orders", 0, offsetEpoch{offset: 40, epoch: 1})}
 
-	discarded, err := client.beginBatch(true)
-	require.NoError(t, err)
-	assert.NotEmpty(t, discarded, "the discarded batch must be handed back so the caller can rewind to it")
+	require.NoError(t, client.beginBatch(true))
 	assert.Empty(t, client.outstanding, "the discarded batch must not linger and be committed later")
 	assert.True(t, client.consuming)
 }
@@ -519,17 +517,15 @@ func TestBeginBatch_DiscardOverridesOutstanding(t *testing.T) {
 // both would poll the same consumer.
 func TestBeginBatch_RejectsConcurrentConsume(t *testing.T) {
 	client := &Client{}
-	_, err := client.beginBatch(false)
-	require.NoError(t, err)
+	require.NoError(t, client.beginBatch(false))
 
-	_, err = client.beginBatch(false)
+	err := client.beginBatch(false)
 	require.Error(t, err, "a consume must fail while another is already polling")
 	assert.Contains(t, err.Error(), "already in flight")
 
 	// Once the first call finishes, the next one is allowed again.
 	client.endBatch(nil)
-	_, err = client.beginBatch(false)
-	assert.NoError(t, err)
+	assert.NoError(t, client.beginBatch(false))
 }
 
 // TestEndBatch_SortsOffsets pins the invariant planCommit depends on: it walks
@@ -719,39 +715,4 @@ func TestFirstOwnFetchError_IgnoresOurOwnPollDeadline(t *testing.T) {
 	}}}
 
 	assert.NoError(t, firstOwnFetchError(context.Background(), fetches, []string{"real.topic"}))
-}
-
-// TestRewindOffsets_TargetsTheFirstUnconfirmedOffset pins where a discarded
-// batch resumes. Forgetting a batch is not undoing it: nothing was committed,
-// so a new client would re-read those records, but THIS client's position has
-// already moved past them and keeps it for the life of the process. Since the
-// server is pooled and long-lived, "discard and consume again" used to return
-// the NEXT messages and step silently over the ones that failed.
-func TestRewindOffsets_TargetsTheFirstUnconfirmedOffset(t *testing.T) {
-	batch := outstandingBatch{"orders": {
-		0: {{offset: 40, epoch: 3}, {offset: 41, epoch: 3}, {offset: 42, epoch: 3}},
-		1: {{offset: 7, epoch: 2}},
-	}}
-
-	got := rewindOffsets(batch)
-
-	assert.Equal(t, kgo.EpochOffset{Epoch: 3, Offset: 40}, got["orders"][0],
-		"the rewind target is the LOWEST offset handed out, not the highest")
-	assert.Equal(t, kgo.EpochOffset{Epoch: 2, Offset: 7}, got["orders"][1])
-}
-
-// The epoch travels with the offset so a leader change since the fetch is
-// detected, rather than the offset being honoured against a truncated log.
-func TestRewindOffsets_CarriesTheLeaderEpoch(t *testing.T) {
-	batch := outstandingBatch{"orders": {0: {{offset: 100, epoch: 9}}}}
-
-	assert.Equal(t, int32(9), rewindOffsets(batch)["orders"][0].Epoch)
-}
-
-func TestRewindOffsets_SkipsEmptyAndNil(t *testing.T) {
-	assert.Empty(t, rewindOffsets(nil))
-	assert.Empty(t, rewindOffsets(outstandingBatch{}),
-		"nothing outstanding means nothing to rewind to")
-	assert.Empty(t, rewindOffsets(outstandingBatch{"orders": {0: {}}}),
-		"a partition that handed out no offsets must not produce a rewind target")
 }
