@@ -301,6 +301,19 @@ func NewClient(cfg config.Config) (*Client, error) {
 		slog.Info("Kafka auto-commit disabled; offsets must be committed via the commit_offsets tool")
 	}
 
+	// Where a group starts on a partition it has no committed offset for. Left
+	// alone when unset, so this cannot change what existing deployments do.
+	// See config.Config.KafkaConsumeResetOffset for why it is worth being
+	// explicit about.
+	switch cfg.KafkaConsumeResetOffset {
+	case "earliest":
+		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+		slog.Info("Uncommitted partitions will be read from the earliest offset")
+	case "latest":
+		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+		slog.Info("Uncommitted partitions will be read from the latest offset")
+	}
+
 	// --- TLS Configuration ---
 	if cfg.TLSEnable {
 		tlsConfig := &tls.Config{
@@ -431,15 +444,10 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 		return nil, fmt.Errorf("kafka client is closed")
 	}
 
-	// Check for general fetch errors. Our own poll bound expiring is NOT an
-	// error — it is how "the topic is empty" is reported — so it is filtered
-	// out here. A deadline on the CALLER's context still surfaces, because in
-	// that case pollCtx and ctx expire together and ctx.Err() is set too.
-	for _, e := range fetches.Errors() {
-		if errors.Is(e.Err, context.DeadlineExceeded) && ctx.Err() == nil {
-			continue
-		}
-		return nil, fmt.Errorf("fetch error on topic %q (partition %d): %w", e.Topic, e.Partition, e.Err)
+	// Fetch errors, minus the two kinds that are not this call's to report —
+	// see firstOwnFetchError.
+	if err := firstOwnFetchError(ctx, fetches, topics); err != nil {
+		return nil, err
 	}
 
 	consumedMessages, batch, skipped := collectMessages(fetches, topics, maxMessages)
@@ -453,6 +461,41 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// With KAFKA_AUTO_COMMIT=true kgo commits offsets on its own at poll time.
 
 	return consumedMessages, nil
+}
+
+// firstOwnFetchError returns the first fetch error that belongs to THIS call,
+// or nil if there is none.
+//
+// Two classes of error are deliberately not ours:
+//
+// Our own poll bound expiring is not an error at all - it is how "the topic is
+// empty" is reported. A deadline on the CALLER's context still surfaces,
+// because then pollCtx and ctx expire together and ctx.Err() is set too.
+//
+// Neither is an error on a topic this call did not ask for. Subscriptions
+// accumulate - AddConsumeTopics unions, and nothing ever removes a topic - so a
+// name added by an earlier call is still subscribed and still fetched here.
+// Failing on it let one mistyped topic poison every later call in the process,
+// recoverable only by restarting it, even though collectMessages then dropped
+// those very records. A blank topic marks a client-level error rather than a
+// per-topic one, so that always belongs to the caller.
+func firstOwnFetchError(ctx context.Context, fetches kgo.Fetches, topics []string) error {
+	requested := make(map[string]struct{}, len(topics))
+	for _, t := range topics {
+		requested[t] = struct{}{}
+	}
+	for _, e := range fetches.Errors() {
+		if errors.Is(e.Err, context.DeadlineExceeded) && ctx.Err() == nil {
+			continue
+		}
+		if _, ok := requested[e.Topic]; !ok && e.Topic != "" {
+			slog.WarnContext(ctx, "Ignoring a fetch error on a topic this call did not request",
+				"topic", e.Topic, "partition", e.Partition, "error", e.Err)
+			continue
+		}
+		return fmt.Errorf("fetch error on topic %q (partition %d): %w", e.Topic, e.Partition, e.Err)
+	}
+	return nil
 }
 
 // collectMessages turns a fetch into the messages to return plus the record of

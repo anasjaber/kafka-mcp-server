@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -657,4 +658,61 @@ func TestListTopics(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "Expected to find topic '%s' in the list %v", topicToCreate, topics)
+}
+
+// errFetchOf builds a fetch carrying a partition-level error, which is what
+// fetches.Errors() walks.
+func errFetchOf(topic string, partition int32, err error) kgo.FetchTopic {
+	return kgo.FetchTopic{
+		Topic:      topic,
+		Partitions: []kgo.FetchPartition{{Partition: partition, Err: err}},
+	}
+}
+
+// TestFirstOwnFetchError_IgnoresUnrequestedTopic is the other half of the
+// subscription leak that TestCollectMessages_FiltersTopicsNotRequested covers.
+// Dropping the RECORDS of an unrequested topic was not enough: the error scan
+// ran first and aborted the whole call, so a single mistyped topic name failed
+// every later call in the process — with no way back but a restart, because
+// nothing ever unsubscribes.
+func TestFirstOwnFetchError_IgnoresUnrequestedTopic(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		errFetchOf("typo.topic", 0, kerr.TopicAuthorizationFailed),
+	}}}
+
+	assert.NoError(t, firstOwnFetchError(context.Background(), fetches, []string{"real.topic"}))
+}
+
+// The converse: an error on a topic the caller did ask about is theirs, and
+// must arrive intact rather than as an empty batch.
+func TestFirstOwnFetchError_ReportsRequestedTopic(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		errFetchOf("real.topic", 2, kerr.TopicAuthorizationFailed),
+	}}}
+
+	err := firstOwnFetchError(context.Background(), fetches, []string{"real.topic"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "real.topic", "the message must name the topic that failed")
+	assert.ErrorIs(t, err, kerr.TopicAuthorizationFailed)
+}
+
+// A client-level failure carries no topic, so it can never match the requested
+// set. It still has to surface, or a broken connection would read as success.
+func TestFirstOwnFetchError_ReportsClientLevelError(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		errFetchOf("", 0, errors.New("broker transport failure")),
+	}}}
+
+	require.Error(t, firstOwnFetchError(context.Background(), fetches, []string{"real.topic"}))
+}
+
+// Our own poll bound expiring is how "nothing new" is reported. Treating it as
+// a failure would make every scheduled poll of a quiet topic an error.
+func TestFirstOwnFetchError_IgnoresOurOwnPollDeadline(t *testing.T) {
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{
+		errFetchOf("real.topic", 0, context.DeadlineExceeded),
+	}}}
+
+	assert.NoError(t, firstOwnFetchError(context.Background(), fetches, []string{"real.topic"}))
 }

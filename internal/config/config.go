@@ -48,6 +48,22 @@ type Config struct {
 	// caller times out and reports a failure.
 	KafkaMaxPollWaitMs int
 
+	// KafkaConsumeResetOffset picks where a consumer group starts reading a
+	// partition it has NO committed offset for, and where it resumes after an
+	// OffsetOutOfRange. It is the same knob as the Java client's
+	// auto.offset.reset: "earliest" | "latest".
+	//
+	// Empty means "do not set it", leaving franz-go's own default in place, so
+	// existing deployments keep behaving exactly as they did. Making this
+	// explicit matters because the default is easy to guess wrong: a group
+	// parked at the tail returns an empty batch with no error, which reads as
+	// "the topic is empty" when the topic in fact holds a full backlog.
+	//
+	// It does NOT override committed offsets. A group that has already
+	// recorded progress resumes from that progress whatever this says; moving
+	// one is a `kafka-consumer-groups.sh --reset-offsets` job.
+	KafkaConsumeResetOffset string
+
 	// HTTP Server Configuration
 	HTTPPort int // HTTP server port (default: 8080)
 
@@ -107,6 +123,18 @@ func LoadConfig() Config {
 		}
 	}
 
+	// Validated here rather than at the call site so an unrecognised value
+	// cannot silently pick a start position: it warns and falls back to
+	// franz-go's default, which is what an unset variable already gives.
+	consumeResetOffset := strings.ToLower(strings.TrimSpace(getEnv("KAFKA_CONSUME_RESET_OFFSET", "")))
+	switch consumeResetOffset {
+	case "", "earliest", "latest":
+	default:
+		slog.Warn("Invalid KAFKA_CONSUME_RESET_OFFSET value, leaving the client default in place",
+			"value", consumeResetOffset, "valid", "earliest|latest")
+		consumeResetOffset = ""
+	}
+
 	autoCommitStr := getEnv("KAFKA_AUTO_COMMIT", "false")
 	kafkaAutoCommit, err := strconv.ParseBool(autoCommitStr)
 	if err != nil {
@@ -156,8 +184,9 @@ func LoadConfig() Config {
 		TLSEnable:             tlsEnable,
 		TLSInsecureSkipVerify: tlsInsecureSkipVerify,
 
-		KafkaAutoCommit:    kafkaAutoCommit,
-		KafkaMaxPollWaitMs: kafkaMaxPollWaitMs,
+		KafkaAutoCommit:         kafkaAutoCommit,
+		KafkaMaxPollWaitMs:      kafkaMaxPollWaitMs,
+		KafkaConsumeResetOffset: consumeResetOffset,
 
 		HTTPPort: httpPort,
 

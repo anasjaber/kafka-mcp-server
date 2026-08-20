@@ -335,3 +335,36 @@ func TestLoadConfig_ConsumerGroupBlank(t *testing.T) {
 		t.Errorf("Expected a blank consumer group to fall back to the client ID, got %q", cfg.KafkaConsumerGroup)
 	}
 }
+
+// TestLoadConfig_ConsumeResetOffset covers the setting that decides where a
+// group with no committed offsets starts reading. Getting it wrong is
+// invisible rather than loud: the consumer parks at the tail and returns an
+// empty batch with no error, which reads as "the topic is empty" while a full
+// backlog sits behind it.
+func TestLoadConfig_ConsumeResetOffset(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+		want string
+	}{
+		{"unset leaves the client default in place", "", ""},
+		{"earliest", "earliest", "earliest"},
+		{"latest", "latest", "latest"},
+		{"case and padding are normalised", "  EARLIEST  ", "earliest"},
+		{"an unrecognised value must not pick a side", "beginning", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Clearenv()
+			if tc.env != "" {
+				_ = os.Setenv("KAFKA_CONSUME_RESET_OFFSET", tc.env)
+			}
+			defer os.Clearenv()
+
+			if got := LoadConfig().KafkaConsumeResetOffset; got != tc.want {
+				t.Errorf("KAFKA_CONSUME_RESET_OFFSET=%q: expected %q, got %q", tc.env, tc.want, got)
+			}
+		})
+	}
+}
