@@ -284,6 +284,7 @@ The server exposes the following tools for Kafka interaction. For detailed docum
 
 - **produce_message**: Produces messages to Kafka topics
 - **consume_messages**: Consumes messages from Kafka topics in batch operations
+- **commit_offsets**: Commits consumer group offsets after messages have been processed (manual-commit mode only)
 - **list_brokers**: Lists all configured Kafka broker addresses
 - **describe_topic**: Provides comprehensive metadata for specific topics
 - **list_consumer_groups**: Enumerates all consumer groups in the cluster
@@ -364,13 +365,44 @@ The server can be configured using the following environment variables:
 | Variable | Description | Default |
 | :------- | :---------- | :------ |
 | `KAFKA_BROKERS` | Comma-separated list of Kafka broker addresses | `localhost:9092` |
-| `KAFKA_CLIENT_ID` | Kafka client ID used for connections | `kafka-mcp-server` |
+| `KAFKA_CLIENT_ID` | Kafka client ID: a label attached to this server's connections, used by brokers for logging, metrics and quotas | `kafka-mcp-server` |
+| `KAFKA_CONSUMER_GROUP` | Consumer group this server joins. Decides whose consumption progress the server shares and which partitions it is assigned | value of `KAFKA_CLIENT_ID` |
 | `MCP_TRANSPORT` | MCP transport method (stdio/http) | `stdio` |
 | `KAFKA_SASL_MECHANISM` | SASL mechanism: `plain`, `scram-sha-256`, `scram-sha-512`, or `""` (disabled) | `""` |
 | `KAFKA_SASL_USER` | Username for SASL authentication | `""` |
 | `KAFKA_SASL_PASSWORD` | Password for SASL authentication | `""` |
 | `KAFKA_TLS_ENABLE` | Enable TLS for Kafka connection (`true` or `false`) | `false` |
 | `KAFKA_TLS_INSECURE_SKIP_VERIFY` | Skip TLS certificate verification (`true` or `false`) | `false` |
+| `KAFKA_AUTO_COMMIT` | Commit consumed offsets automatically at poll time (`true` or `false`). Leave `false` for at-least-once delivery, where the caller commits with the `commit_offsets` tool after processing | `false` |
+
+### Client ID vs consumer group
+
+These are two different identities and only one of them affects delivery:
+
+- `KAFKA_CLIENT_ID` labels the connection. Brokers use it for logging, metrics and quotas; it has no effect on which messages you receive.
+- `KAFKA_CONSUMER_GROUP` is the group whose committed offsets this server reads and advances. Members of one group **split** the partitions of a topic between them.
+
+They were previously a single setting, so two deployments that both kept the default client ID joined the same group and each received only part of the traffic. Set `KAFKA_CONSUMER_GROUP` explicitly per deployment: use the **same** value when you deliberately want to share progress across replicas, and **different** values when each deployment must see every message. Leaving it unset keeps the previous behaviour, so existing deployments do not change groups on upgrade.
+
+### At-least-once delivery
+
+With `KAFKA_AUTO_COMMIT=true`, offsets are committed when messages are polled, so a message counts as delivered before the caller has done anything with it: if downstream processing fails, that message is gone.
+
+The default is `false`, which matches how this server has always behaved — it has never committed offsets, because `NewClient` passes `kgo.DisableAutoCommit()`. The difference is that you can now finish the job:
+
+1. Call `consume_messages` - nothing is committed.
+2. Durably process/persist the messages.
+3. Call `commit_offsets` with the `topic`, `partition` and `offset` of each message processed (all three come straight from the `consume_messages` result).
+
+The server commits `offset + 1`, since a Kafka committed offset is the next offset to read. Calling `commit_offsets` while `KAFKA_AUTO_COMMIT=true` returns an error rather than silently doing nothing.
+
+Three things make the round trip safe:
+
+- **One batch at a time.** The server remembers the offsets it handed out. A second `consume_messages` fails while that batch is uncommitted, because a single consumer serves every caller and interleaved callers otherwise commit each other's progress. Pass `discard_outstanding: true` to abandon a batch deliberately.
+- **No committing past a gap.** Report 40 and 42 while 41 failed, and the server commits through 40, not through 42. Committing past 41 would mark it delivered and it would never come back. The response says what was withheld and why.
+- **Real leader epochs.** The epoch each record was fetched under is committed with it, so the broker can reject a commit for an offset that a leader change has truncated away.
+
+The `commit_offsets` response reports only what was actually sent to Kafka, so it never claims progress the group did not make.
 
 ### OAuth 2.1 Configuration (HTTP Transport Only)
 

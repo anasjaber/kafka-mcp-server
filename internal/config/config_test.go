@@ -117,6 +117,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err := os.Unsetenv("KAFKA_TLS_INSECURE_SKIP_VERIFY"); err != nil {
 		t.Logf("Failed to unset KAFKA_TLS_INSECURE_SKIP_VERIFY: %v", err)
 	}
+	if err := os.Unsetenv("KAFKA_AUTO_COMMIT"); err != nil {
+		t.Logf("Failed to unset KAFKA_AUTO_COMMIT: %v", err)
+	}
 
 	cfg := LoadConfig()
 
@@ -149,6 +152,45 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.OAuthProvider != "okta" {
 		t.Errorf("Expected default OAuthProvider okta, got %s", cfg.OAuthProvider)
+	}
+	if cfg.KafkaAutoCommit {
+		t.Errorf("Expected default KafkaAutoCommit false, got %v", cfg.KafkaAutoCommit)
+	}
+}
+
+// TestLoadConfig_AutoCommit pins the default to false. NewClient has always
+// passed kgo.DisableAutoCommit() unconditionally, so this server has never
+// committed offsets; defaulting to true would silently start committing at poll
+// time for every existing deployment. A typo must not enable it either.
+func TestLoadConfig_AutoCommit(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		set      bool
+		expected bool
+	}{
+		{name: "Unset defaults to false", set: false, expected: false},
+		{name: "Explicit false", value: "false", set: true, expected: false},
+		{name: "Explicit true", value: "true", set: true, expected: true},
+		{name: "Zero means false", value: "0", set: true, expected: false},
+		{name: "One means true", value: "1", set: true, expected: true},
+		{name: "Invalid value falls back to false", value: "maybe", set: true, expected: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			os.Clearenv()
+			defer os.Clearenv()
+			if tt.set {
+				_ = os.Setenv("KAFKA_AUTO_COMMIT", tt.value)
+			}
+
+			cfg := LoadConfig()
+
+			if cfg.KafkaAutoCommit != tt.expected {
+				t.Errorf("Expected KafkaAutoCommit %v, got %v", tt.expected, cfg.KafkaAutoCommit)
+			}
+		})
 	}
 }
 
@@ -241,5 +283,88 @@ func TestLoadConfig_HTTPPortInvalid(t *testing.T) {
 
 	if cfg.HTTPPort != 8080 {
 		t.Errorf("Expected HTTPPort to fallback to 8080, got %d", cfg.HTTPPort)
+	}
+}
+
+// TestLoadConfig_ConsumerGroupDefaultsToClientID pins the backwards-compatible
+// fallback. The group ID used to BE the client ID, so a deployment that sets
+// only KAFKA_CLIENT_ID must keep joining exactly the same group it always has.
+func TestLoadConfig_ConsumerGroupDefaultsToClientID(t *testing.T) {
+	os.Clearenv()
+	_ = os.Setenv("KAFKA_CLIENT_ID", "my-client")
+	defer os.Clearenv()
+
+	cfg := LoadConfig()
+
+	if cfg.KafkaConsumerGroup != "my-client" {
+		t.Errorf("Expected consumer group to fall back to the client ID \"my-client\", got %q", cfg.KafkaConsumerGroup)
+	}
+}
+
+// TestLoadConfig_ConsumerGroupSeparateFromClientID covers the reason the
+// setting exists: with one knob feeding both, two deployments left on the
+// default client ID silently joined one group and split the partitions, each
+// seeing only half the messages.
+func TestLoadConfig_ConsumerGroupSeparateFromClientID(t *testing.T) {
+	os.Clearenv()
+	_ = os.Setenv("KAFKA_CLIENT_ID", "my-client")
+	_ = os.Setenv("KAFKA_CONSUMER_GROUP", "my-group")
+	defer os.Clearenv()
+
+	cfg := LoadConfig()
+
+	if cfg.KafkaConsumerGroup != "my-group" {
+		t.Errorf("Expected consumer group \"my-group\", got %q", cfg.KafkaConsumerGroup)
+	}
+	if cfg.KafkaClientID != "my-client" {
+		t.Errorf("Expected client ID \"my-client\", got %q", cfg.KafkaClientID)
+	}
+}
+
+// TestLoadConfig_ConsumerGroupBlank guards the empty-string case: an env var
+// that is set but blank is "not configured", not "join the group named \"\"".
+func TestLoadConfig_ConsumerGroupBlank(t *testing.T) {
+	os.Clearenv()
+	_ = os.Setenv("KAFKA_CLIENT_ID", "my-client")
+	_ = os.Setenv("KAFKA_CONSUMER_GROUP", "")
+	defer os.Clearenv()
+
+	cfg := LoadConfig()
+
+	if cfg.KafkaConsumerGroup != "my-client" {
+		t.Errorf("Expected a blank consumer group to fall back to the client ID, got %q", cfg.KafkaConsumerGroup)
+	}
+}
+
+// TestLoadConfig_ConsumeResetOffset covers the setting that decides where a
+// group with no committed offsets starts reading. Getting it wrong is
+// invisible rather than loud: the consumer parks at the tail and returns an
+// empty batch with no error, which reads as "the topic is empty" while a full
+// backlog sits behind it.
+func TestLoadConfig_ConsumeResetOffset(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+		want string
+	}{
+		{"unset leaves the client default in place", "", ""},
+		{"earliest", "earliest", "earliest"},
+		{"latest", "latest", "latest"},
+		{"case and padding are normalised", "  EARLIEST  ", "earliest"},
+		{"an unrecognised value must not pick a side", "beginning", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Clearenv()
+			if tc.env != "" {
+				_ = os.Setenv("KAFKA_CONSUME_RESET_OFFSET", tc.env)
+			}
+			defer os.Clearenv()
+
+			if got := LoadConfig().KafkaConsumeResetOffset; got != tc.want {
+				t.Errorf("KAFKA_CONSUME_RESET_OFFSET=%q: expected %q, got %q", tc.env, tc.want, got)
+			}
+		})
 	}
 }

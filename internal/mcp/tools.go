@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server" // Import directly without alias
@@ -27,7 +28,7 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 		topic := req.GetString("topic", "")
 		keyArg := req.GetString("key", "")
 		value := req.GetString("value", "")
-		
+
 		if topic == "" {
 			return mcp.NewToolResultError("Missing required parameter: topic (string)"), nil
 		}
@@ -55,16 +56,18 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 	// --- consume_messages tool definition and handler ---
 	consumeTool := mcp.NewTool("consume_messages",
-		mcp.WithDescription("Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets."),
+		mcp.WithDescription("Consumes messages from one or more Kafka topics in a single batch operation. Use this tool to retrieve recent messages for analysis, monitoring, or processing. Messages are consumed from the latest available offsets. Offsets are committed automatically unless the server runs with KAFKA_AUTO_COMMIT=false, in which case nothing is committed here and you must call commit_offsets with the topic/partition/offset of each message you have durably processed. Only one batch may be outstanding at a time: while a previous batch is uncommitted this tool returns an error rather than handing out more messages."),
 		mcp.WithArray("topics", mcp.Required(), mcp.Description("Array of Kafka topic names to consume messages from. Each topic must exist in the cluster."), mcp.Items(map[string]any{"type": "string"})),
 		mcp.WithNumber("max_messages", mcp.Description("Maximum number of messages to consume across all topics (default: 10). Use higher values for bulk processing, lower values for quick sampling.")),
+		mcp.WithBoolean("discard_outstanding", mcp.Description("Abandon the previous uncommitted batch and consume anyway (default: false). Those messages are then never committed by this call, so they stay uncommitted in the group and will be redelivered from the last committed offset. Use only when you have deliberately given up on processing them.")),
 	)
 
 	s.AddTool(consumeTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) { // Use mcp.CallToolRequest, mcp.CallToolResult
 		topicsArg := req.GetStringSlice("topics", []string{})
-		
+
 		// Handle max_messages parameter with default
 		maxMessages := int(req.GetFloat("max_messages", 10))
+		discardOutstanding := req.GetBool("discard_outstanding", false)
 
 		// Use the topics directly since GetStringSlice returns []string
 		topics := topicsArg
@@ -73,10 +76,10 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 			return mcp.NewToolResultError("No valid topics provided."), nil // Use mcp.NewToolResultError
 		}
 
-		slog.InfoContext(ctx, "Executing consume_messages tool", "topics", topics, "maxMessages", maxMessages)
+		slog.InfoContext(ctx, "Executing consume_messages tool", "topics", topics, "maxMessages", maxMessages, "discardOutstanding", discardOutstanding)
 
 		// Call the client method
-		messages, err := kafkaClient.ConsumeMessages(ctx, topics, maxMessages)
+		messages, err := kafkaClient.ConsumeMessages(ctx, topics, maxMessages, discardOutstanding)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to consume messages", "error", err)
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to consume messages: %v", err)), nil // Use mcp.NewToolResultError
@@ -93,6 +96,50 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 
 		// Return JSON as text
 		return mcp.NewToolResultText(string(jsonData)), nil // Use mcp.NewToolResultText
+	})
+
+	// --- commit_offsets tool definition and handler ---
+	commitOffsetsTool := mcp.NewTool("commit_offsets",
+		mcp.WithDescription("Commits consumer group offsets for messages returned by consume_messages, so they are not re-delivered. Only usable when the server runs with KAFKA_AUTO_COMMIT=false; otherwise offsets are already committed at poll time and this tool returns an error. For each entry pass the offset of the LAST message you successfully processed on that topic/partition: the server commits that offset plus one, because a Kafka committed offset means 'the next offset to read'. Call this only after the messages are durably processed - that is what makes delivery at-least-once."),
+		mcp.WithArray("offsets", mcp.Required(), mcp.Description("Array of offsets to commit. Each element is an object with 'topic' (string), 'partition' (number) and 'offset' (number, the last processed offset on that partition, taken straight from a consume_messages result)."),
+			mcp.Items(map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"topic":     map[string]any{"type": "string", "description": "Kafka topic name."},
+					"partition": map[string]any{"type": "number", "description": "Partition ID."},
+					"offset":    map[string]any{"type": "number", "description": "Offset of the last successfully processed message on this partition."},
+				},
+				"required": []string{"topic", "partition", "offset"},
+			})),
+	)
+
+	s.AddTool(commitOffsetsTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		offsets, err := parseCommitOffsets(cfg, req.GetArguments())
+		if err != nil {
+			slog.ErrorContext(ctx, "Rejected commit_offsets request", "error", err)
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		slog.InfoContext(ctx, "Executing commit_offsets tool", "partitionCount", len(offsets))
+
+		// The result is built from the commits that were actually sent, so it
+		// reports real progress. Deriving it from the caller's input instead
+		// claimed every entry was committed: inputs 99 and 10 on one partition
+		// reported "committed 100 and 11" when only 100 ever reached Kafka.
+		result, err := kafkaClient.CommitOffsets(ctx, offsets)
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to commit offsets", "error", err)
+			return mcp.NewToolResultError(fmt.Sprintf("Failed to commit offsets: %v", err)), nil
+		}
+
+		jsonData, marshalErr := json.MarshalIndent(result, "", "  ")
+		if marshalErr != nil {
+			slog.ErrorContext(ctx, "Failed to marshal committed offsets to JSON", "error", marshalErr)
+			return mcp.NewToolResultError("Internal server error: failed to marshal results"), nil
+		}
+
+		slog.InfoContext(ctx, "Finished committing offsets", "committedPartitions", len(result.Committed), "withheldOffsets", len(result.Withheld))
+		return mcp.NewToolResultText(string(jsonData)), nil
 	})
 
 	// --- NEW: List Brokers Tool ---
@@ -371,4 +418,89 @@ func RegisterTools(s *server.MCPServer, kafkaClient kafka.KafkaClient, cfg confi
 	})
 
 	// TODO: Add admin tools (create_topic, delete_topic, etc.)
+}
+
+// parseCommitOffsets validates the arguments of the commit_offsets tool.
+//
+// It rejects the call outright when the server is running with auto-commit on:
+// a caller that manually commits while kgo is also committing at poll time has
+// a correctness bug, and silently succeeding would hide it.
+func parseCommitOffsets(cfg config.Config, args map[string]any) ([]kafka.TopicPartitionOffset, error) {
+	if cfg.KafkaAutoCommit {
+		return nil, fmt.Errorf("commit_offsets is unavailable: the server runs with KAFKA_AUTO_COMMIT=true, so offsets are already committed when messages are polled. Restart the server with KAFKA_AUTO_COMMIT=false to take manual control of commits")
+	}
+
+	raw, ok := args["offsets"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("missing or invalid required parameter: offsets (array of {topic, partition, offset})")
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("parameter 'offsets' must contain at least one entry")
+	}
+
+	offsets := make([]kafka.TopicPartitionOffset, 0, len(raw))
+	for i, item := range raw {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("offsets[%d] must be an object with 'topic', 'partition' and 'offset'", i)
+		}
+
+		topic, ok := entry["topic"].(string)
+		if !ok || topic == "" {
+			return nil, fmt.Errorf("offsets[%d].topic must be a non-empty string", i)
+		}
+
+		partition, err := wholeNumber(entry["partition"])
+		if err != nil {
+			return nil, fmt.Errorf("offsets[%d].partition must be a non-negative whole number: %w", i, err)
+		}
+		if partition < 0 || partition > math.MaxInt32 {
+			return nil, fmt.Errorf("offsets[%d].partition must be a non-negative whole number no larger than %d, got %d", i, int64(math.MaxInt32), partition)
+		}
+
+		offset, err := wholeNumber(entry["offset"])
+		if err != nil {
+			return nil, fmt.Errorf("offsets[%d].offset must be a non-negative whole number: %w", i, err)
+		}
+		if offset < 0 {
+			return nil, fmt.Errorf("offsets[%d].offset must be a non-negative whole number, got %d", i, offset)
+		}
+
+		offsets = append(offsets, kafka.TopicPartitionOffset{
+			Topic:     topic,
+			Partition: int32(partition),
+			Offset:    offset,
+		})
+	}
+
+	return offsets, nil
+}
+
+// maxExactJSONInt is 2^53, the largest integer a float64 can hold without
+// losing its neighbours. Above it the representable values are spaced 2 or more
+// apart, so an integer that arrives here is not necessarily the integer that
+// was sent.
+const maxExactJSONInt = 1 << 53
+
+// wholeNumber extracts an integer from a JSON number (always a float64 once
+// decoded), rejecting fractional values that would silently truncate and
+// values too large for the decoding to have been lossless.
+func wholeNumber(v any) (int64, error) {
+	f, ok := v.(float64)
+	if !ok {
+		return 0, fmt.Errorf("not a number")
+	}
+	// Trunc rejects fractions and NaN.
+	if f != math.Trunc(f) {
+		return 0, fmt.Errorf("not a whole number")
+	}
+	// The magnitude bound rejects infinities and, more importantly, integers
+	// that JSON decoding has already corrupted: offset 9007199254740995 becomes
+	// 9007199254740996 on the way in, and committing that would skip a record
+	// the caller never processed. It looks whole, so nothing downstream can tell
+	// it apart from a value that really was sent.
+	if math.Abs(f) > maxExactJSONInt {
+		return 0, fmt.Errorf("magnitude exceeds 2^53 (%d), above which JSON numbers cannot be decoded exactly, so this value may not be the one that was sent", int64(maxExactJSONInt))
+	}
+	return int64(f), nil
 }

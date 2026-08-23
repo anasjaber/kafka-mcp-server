@@ -12,8 +12,14 @@ type KafkaClient interface {
 	ProduceMessage(ctx context.Context, topic string, key, value []byte) error
 
 	// ConsumeMessages polls for messages from the specified topics.
-	// It returns a slice of consumed messages or an error.
-	ConsumeMessages(ctx context.Context, topics []string, maxMessages int) ([]Message, error)
+	// It returns a slice of consumed messages or an error. It fails while an
+	// earlier batch is still outstanding unless discardOutstanding is set.
+	ConsumeMessages(ctx context.Context, topics []string, maxMessages int, discardOutstanding bool) ([]Message, error)
+
+	// CommitOffsets commits the given offsets for the client's consumer group.
+	// Each offset is the last successfully processed one; offset+1 is committed.
+	// The result reports what was committed and what was withheld.
+	CommitOffsets(ctx context.Context, offsets []TopicPartitionOffset) (*CommitResult, error)
 
 	// ListTopics retrieves a list of topic names from the Kafka cluster.
 	ListTopics(ctx context.Context) ([]string, error)
