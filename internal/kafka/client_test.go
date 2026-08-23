@@ -246,6 +246,67 @@ func fetchCommittedOffset(t *testing.T, client *Client, group, topic string, par
 	return -1
 }
 
+// TestCommitFromAnotherProcess reproduces the pooled-deployment topology that
+// broke production: the worker's gateway runs several server processes for one
+// connection, so consume_messages and commit_offsets can land on DIFFERENT
+// processes. The second Client here IS that other process — same config, no
+// shared state. Before consumers became transient, the consuming client's
+// group membership outlived the poll, and the memberless commit from the
+// other process was refused with UNKNOWN_MEMBER_ID.
+func TestCommitFromAnotherProcess(t *testing.T) {
+	if testKafkaContainer == nil {
+		t.Skip("Skipping test: Kafka container not available")
+	}
+	require.NotEmpty(t, testKafkaBrokers, "Kafka brokers should be set by TestMain")
+
+	cfg := getTestConfig()
+	// Its own group, so this test's offsets cannot interfere with the
+	// round-trip test's, whichever order they run in.
+	cfg.KafkaConsumerGroup = "test-cross-process-group"
+
+	consumerProc, err := NewClient(cfg)
+	require.NoError(t, err)
+	defer consumerProc.Close()
+	committerProc, err := NewClient(cfg)
+	require.NoError(t, err)
+	defer committerProc.Close()
+
+	ctx := context.Background()
+	topic := "test-cross-process-commit"
+	createTestTopic(t, consumerProc, topic)
+	require.NoError(t, consumerProc.ProduceMessage(ctx, topic, []byte("k1"), []byte("first")))
+	require.NoError(t, consumerProc.ProduceMessage(ctx, topic, []byte("k2"), []byte("second")))
+	time.Sleep(2 * time.Second)
+
+	messages, err := consumerProc.ConsumeMessages(ctx, []string{topic}, 1, false)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	assert.Equal(t, "first", messages[0].Value)
+
+	// The other process never consumed and holds no outstanding batch; its
+	// commit must still land.
+	result, err := committerProc.CommitOffsets(ctx, []TopicPartitionOffset{{
+		Topic:     messages[0].Topic,
+		Partition: messages[0].Partition,
+		Offset:    messages[0].Offset,
+	}})
+	require.NoError(t, err, "a commit from a process that did not consume must succeed")
+	require.Len(t, result.Committed, 1)
+
+	// Proven on the broker, not by a nil error.
+	stored := fetchCommittedOffset(t, committerProc, "test-cross-process-group", topic, messages[0].Partition)
+	assert.Equal(t, messages[0].Offset+1, stored)
+
+	// The next consume resumes PAST the committed message. The consuming
+	// process still holds its own outstanding-batch ledger for the first
+	// batch — the commit happened elsewhere — so discard it, exactly as a
+	// caller resuming work on another pooled process would.
+	messages2, err := consumerProc.ConsumeMessages(ctx, []string{topic}, 1, true)
+	require.NoError(t, err)
+	require.Len(t, messages2, 1)
+	assert.Equal(t, "second", messages2[0].Value, "the committed message must not be re-delivered")
+}
+
 // TestPlanCommit_NoOutstandingBatch covers the fallback path, where the server
 // has no record of handing these offsets out (a restart mid-processing, or a
 // caller committing offsets obtained elsewhere). There is nothing to detect a
@@ -639,8 +700,10 @@ func TestListTopics(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Produce to a topic first to ensure it exists
+	// Create, then produce — the confluent-local broker does not auto-create
+	// on produce (see createTestTopic), and this test predates that helper.
 	topicToCreate := "topic-for-listing-test"
+	createTestTopic(t, client, topicToCreate)
 	err = client.ProduceMessage(ctx, topicToCreate, nil, []byte("dummy message"))
 	require.NoError(t, err)
 	time.Sleep(2 * time.Second) // Give Kafka time to create/register the topic
@@ -715,4 +778,76 @@ func TestFirstOwnFetchError_IgnoresOurOwnPollDeadline(t *testing.T) {
 	}}}
 
 	assert.NoError(t, firstOwnFetchError(context.Background(), fetches, []string{"real.topic"}))
+}
+
+// TestCommitWhileGroupHasLiveMember reproduces the production topology that
+// defeated the memberless commit (2026-08-23): intake runs overlap, so at
+// commit time ANOTHER run's consume_messages holds a live group member and the
+// coordinator fences the generation -1 commit with UNKNOWN_MEMBER_ID. The
+// commit must then land via the transient-member fallback — joining the group
+// for real and committing with a granted identity — rather than telling the
+// caller to retry into an empty instant that may never come.
+func TestCommitWhileGroupHasLiveMember(t *testing.T) {
+	if testKafkaContainer == nil {
+		t.Skip("Skipping test: Kafka container not available")
+	}
+	require.NotEmpty(t, testKafkaBrokers, "Kafka brokers should be set by TestMain")
+
+	cfg := getTestConfig()
+	cfg.KafkaConsumerGroup = "test-live-member-group"
+
+	consumerProc, err := NewClient(cfg)
+	require.NoError(t, err)
+	defer consumerProc.Close()
+	committerProc, err := NewClient(cfg)
+	require.NoError(t, err)
+	defer committerProc.Close()
+
+	ctx := context.Background()
+	topic := "test-commit-while-live"
+	createTestTopic(t, consumerProc, topic)
+	require.NoError(t, consumerProc.ProduceMessage(ctx, topic, []byte("k1"), []byte("first")))
+	require.NoError(t, consumerProc.ProduceMessage(ctx, topic, []byte("k2"), []byte("second")))
+	time.Sleep(2 * time.Second)
+
+	messages, err := consumerProc.ConsumeMessages(ctx, []string{topic}, 1, false)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+
+	// The overlapping run's mid-poll consumer: a real group member that stays
+	// joined (heartbeating) across the commit below.
+	live, err := kgo.NewClient(
+		kgo.SeedBrokers(testKafkaBrokers...),
+		kgo.ConsumerGroup(cfg.KafkaConsumerGroup),
+		kgo.ConsumeTopics(topic),
+		kgo.DisableAutoCommit(),
+	)
+	require.NoError(t, err)
+	defer live.Close()
+	joinCtx, joinCancel := context.WithTimeout(ctx, 15*time.Second)
+	for {
+		pollCtx, pollCancel := context.WithTimeout(joinCtx, 2*time.Second)
+		live.PollFetches(pollCtx)
+		pollCancel()
+		if id, gen := live.GroupMetadata(); id != "" && gen >= 0 {
+			break
+		}
+		require.NoError(t, joinCtx.Err(),
+			"the live member must actually join, or this test tests nothing")
+	}
+	joinCancel()
+
+	// With the group occupied, the memberless form is fenced — the fallback
+	// must carry the commit without an error surfacing to the caller.
+	result, err := committerProc.CommitOffsets(ctx, []TopicPartitionOffset{{
+		Topic:     messages[0].Topic,
+		Partition: messages[0].Partition,
+		Offset:    messages[0].Offset,
+	}})
+	require.NoError(t, err, "commit must succeed via the transient-member fallback while the group is occupied")
+	require.NotNil(t, result)
+
+	committed := fetchCommittedOffset(t, committerProc, cfg.KafkaConsumerGroup, messages[0].Topic, messages[0].Partition)
+	assert.Equal(t, messages[0].Offset+1, committed,
+		"the broker must record the commit at consumed offset + 1")
 }

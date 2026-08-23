@@ -176,7 +176,20 @@ type ClusterOverviewResult struct {
 
 // Client wraps the franz-go Kafka client.
 type Client struct {
+	// kgoClient produces, administers and routes coordinator requests. It
+	// NEVER joins the consumer group — consuming happens on a short-lived
+	// client per ConsumeMessages call (see there), which is what keeps the
+	// group empty between polls so CommitOffsets can commit memberless.
 	kgoClient *kgo.Client
+
+	// consumerOpts is everything a transient consumer client needs except the
+	// group and topics: brokers, client id, TLS/SASL, auto-commit and reset
+	// policy. Captured at construction so ConsumeMessages builds consumers
+	// from the SAME configuration the shared client was built from.
+	consumerOpts []kgo.Opt
+	// groupID is the consumer group every transient consumer joins and every
+	// commit is addressed to.
+	groupID string
 
 	// maxPollWait caps how long a poll waits when the topic has nothing new.
 	// Zero means wait for the caller's context, which is the wrong default for
@@ -185,9 +198,9 @@ type Client struct {
 	maxPollWait time.Duration
 
 	// mu guards the outstanding-batch bookkeeping. consume_messages and
-	// commit_offsets are independent tool calls over ONE process-wide consumer,
-	// so without this two callers interleave and each silently advances the
-	// other's progress: caller A's commit marks caller B's un-processed
+	// commit_offsets are independent tool calls over ONE process-wide batch
+	// ledger, so without this two callers interleave and each silently advances
+	// the other's progress: caller A's commit marks caller B's un-processed
 	// messages as done.
 	mu sync.Mutex
 	// consuming is true while a poll is in flight. The batch that poll will
@@ -281,23 +294,28 @@ func consumerGroup(cfg config.Config) string {
 }
 
 // NewClient creates and initializes a new Kafka client based on the provided configuration.
+//
+// The client it returns does not itself consume: consuming happens on a
+// transient group client built per ConsumeMessages call from the same
+// options, so no group member outlives a poll (see ConsumeMessages and
+// CommitOffsets for why that matters).
 func NewClient(cfg config.Config) (*Client, error) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.KafkaBrokers...),
 		kgo.ClientID(cfg.KafkaClientID),
 		// Corrected BasicLogger usage: write to os.Stderr
 		kgo.WithLogger(kgo.BasicLogger(os.Stderr, kgo.LogLevelInfo, nil)),
-		// The group is a separate identity from the client ID (see
-		// config.Config.KafkaConsumerGroup); it falls back to the client ID when
-		// KAFKA_CONSUMER_GROUP is unset.
-		kgo.ConsumerGroup(consumerGroup(cfg)),
-		kgo.ConsumeTopics(), // Initialize with empty topics, will be added in ConsumeMessages
 	}
+
+	// Options that only mean something on a CONSUMING client. They are kept
+	// out of the shared client — which never consumes — and applied to each
+	// transient consumer instead.
+	consumerOnly := []kgo.Opt{}
 
 	// When auto-commit is off the caller owns commits and must invoke the
 	// commit_offsets tool after it has durably processed the messages.
 	if !cfg.KafkaAutoCommit {
-		opts = append(opts, kgo.DisableAutoCommit())
+		consumerOnly = append(consumerOnly, kgo.DisableAutoCommit())
 		slog.Info("Kafka auto-commit disabled; offsets must be committed via the commit_offsets tool")
 	}
 
@@ -307,10 +325,10 @@ func NewClient(cfg config.Config) (*Client, error) {
 	// explicit about.
 	switch cfg.KafkaConsumeResetOffset {
 	case "earliest":
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+		consumerOnly = append(consumerOnly, kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
 		slog.Info("Uncommitted partitions will be read from the earliest offset")
 	case "latest":
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+		consumerOnly = append(consumerOnly, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
 		slog.Info("Uncommitted partitions will be read from the latest offset")
 	}
 
@@ -378,7 +396,17 @@ func NewClient(cfg config.Config) (*Client, error) {
 	}
 	slog.Info("Successfully pinged Kafka brokers")
 
-	return &Client{kgoClient: cl, maxPollWait: cfg.KafkaMaxPollWait()}, nil
+	// The transient consumers share the base connection options (brokers,
+	// identity, TLS, SASL) plus the consumer-only ones; the group and topics
+	// are added per call.
+	consumerOpts := append(append([]kgo.Opt{}, opts...), consumerOnly...)
+
+	return &Client{
+		kgoClient:    cl,
+		consumerOpts: consumerOpts,
+		groupID:      consumerGroup(cfg),
+		maxPollWait:  cfg.KafkaMaxPollWait(),
+	}, nil
 }
 
 // ProduceMessage sends a message to the specified Kafka topic.
@@ -395,12 +423,23 @@ func (c *Client) ProduceMessage(ctx context.Context, topic string, key, value []
 }
 
 // ConsumeMessages polls for messages from the specified topics.
-// It requires the client to have been initialized with consumer group options.
 // It returns a slice of consumed messages or an error.
+//
+// Each call runs its OWN short-lived consumer-group client: join, poll one
+// batch, close — and closing leaves the group, so no member outlives the
+// call. That is what lets commit_offsets succeed from ANY process: Kafka only
+// accepts a memberless commit while the group is empty, and a long-lived
+// member here is exactly what broke pooled deployments — the gateway runs
+// several server processes for one connection, consume landed on one process
+// and commit on another, and the coordinator answered UNKNOWN_MEMBER_ID
+// because the consuming process still held its membership. The price is a
+// group join per call, which is the right trade for a batch-polling tool.
+//
+// A fresh client resumes from the group's committed offsets, so an
+// uncommitted batch is re-fetched by the next call — at-least-once, exactly
+// as before. Records fetched beyond maxMessages are discarded with the
+// client and equally re-fetched next time, never silently skipped.
 func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessages int, discardOutstanding bool) ([]Message, error) {
-	// Note: This function assumes the kgo.Client was already configured with
-	// kgo.ConsumerGroup(...) during its creation in NewClient.
-
 	if err := c.beginBatch(discardOutstanding); err != nil {
 		return nil, err
 	}
@@ -410,22 +449,30 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// paths publish the empty batch they built.
 	defer func() { c.endBatch(batch) }()
 
-	// Add the requested topics to the subscription.
-	// Note: These topics will remain in the subscription until the client is closed
-	// or they are explicitly removed later. This might be desired behavior for an MCP server.
-	c.kgoClient.AddConsumeTopics(topics...)
+	consumerClientOpts := append(append([]kgo.Opt{}, c.consumerOpts...),
+		kgo.ConsumerGroup(c.groupID),
+		kgo.ConsumeTopics(topics...),
+	)
+	consumer, err := kgo.NewClient(consumerClientOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create consumer client: %w", err)
+	}
+	// Close leaves the group (and, with KAFKA_AUTO_COMMIT=true, commits what
+	// this poll consumed first). See the function comment for why leaving
+	// promptly is load-bearing.
+	defer consumer.Close()
 
 	slog.InfoContext(ctx, "Polling for messages", "topics", topics, "maxMessages", maxMessages)
 
 	// Poll AT MOST maxMessages records. `PollFetches` is `PollRecords(ctx, 0)`,
 	// i.e. unbounded: it drains every buffered record, and the truncation loop
 	// below then discards the surplus. Those discarded records are already
-	// consumed as far as the client is concerned, so the next call resumes
-	// past them — and committing the last RETURNED offset permanently skips
-	// every record that was dropped. Fetch 0..99, return 0..9, commit 9, and
-	// 10..99 are gone. That defeats at-least-once delivery, which is the entire
-	// reason manual commits exist. Bounding the poll leaves the surplus
-	// buffered for the next call instead.
+	// consumed as far as the client is concerned, so committing the last
+	// RETURNED offset would permanently skip every record that was dropped.
+	// Fetch 0..99, return 0..9, commit 9, and 10..99 are gone. That defeats
+	// at-least-once delivery, which is the entire reason manual commits exist.
+	// Bounding the poll keeps the surplus uncommitted on the broker instead,
+	// where the next call re-fetches it.
 	// Bound how long an EMPTY topic can hold the call. PollRecords blocks until
 	// records arrive or ctx ends, so on a drained topic it would block until the
 	// caller's own timeout and surface as a failure. That is wrong for the
@@ -439,7 +486,7 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 		pollCtx, cancel = context.WithTimeout(ctx, c.maxPollWait)
 		defer cancel()
 	}
-	fetches := c.kgoClient.PollRecords(pollCtx, maxMessages)
+	fetches := consumer.PollRecords(pollCtx, maxMessages)
 	if fetches.IsClientClosed() {
 		return nil, fmt.Errorf("kafka client is closed")
 	}
@@ -472,13 +519,12 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 // empty" is reported. A deadline on the CALLER's context still surfaces,
 // because then pollCtx and ctx expire together and ctx.Err() is set too.
 //
-// Neither is an error on a topic this call did not ask for. Subscriptions
-// accumulate - AddConsumeTopics unions, and nothing ever removes a topic - so a
-// name added by an earlier call is still subscribed and still fetched here.
-// Failing on it let one mistyped topic poison every later call in the process,
-// recoverable only by restarting it, even though collectMessages then dropped
-// those very records. A blank topic marks a client-level error rather than a
-// per-topic one, so that always belongs to the caller.
+// Neither is an error on a topic this call did not ask for. Each call now
+// subscribes a fresh client to exactly its own topics, so this cannot occur
+// any more — the filter survives as a cheap guard, because when it DID occur
+// (subscriptions used to accumulate process-wide) one mistyped topic poisoned
+// every later call in the process. A blank topic marks a client-level error
+// rather than a per-topic one, so that always belongs to the caller.
 func firstOwnFetchError(ctx context.Context, fetches kgo.Fetches, topics []string) error {
 	requested := make(map[string]struct{}, len(topics))
 	for _, t := range topics {
@@ -501,14 +547,12 @@ func firstOwnFetchError(ctx context.Context, fetches kgo.Fetches, topics []strin
 // collectMessages turns a fetch into the messages to return plus the record of
 // what was handed out, and reports how many records it skipped.
 //
-// It returns only records for the topics THIS call asked for. Subscriptions
-// accumulate - AddConsumeTopics unions, and a subscription outlives the call
-// that added it - so a fetch legitimately carries records from topics an
-// earlier call subscribed to. Unfiltered, consume_messages(["B"]) answers with
-// topic A's records, and the caller goes on to commit offsets for a topic it
-// never asked about. Filtering is the safe half of the fix: dropping
-// subscriptions instead would fight the consumer group's own assignment
-// lifecycle.
+// It returns only records for the topics THIS call asked for. With one fresh
+// client per call subscribed to exactly its own topics, a foreign record can
+// no longer arrive — but when subscriptions accumulated process-wide,
+// consume_messages(["B"]) answered with topic A's records and the caller went
+// on to commit offsets for a topic it never asked about. The filter stays as
+// the cheap guard that made that impossible.
 func collectMessages(fetches kgo.Fetches, topics []string, maxMessages int) ([]Message, outstandingBatch, int) {
 	wanted := make(map[string]struct{}, len(topics))
 	for _, topic := range topics {
@@ -699,25 +743,40 @@ func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffs
 		return result, nil
 	}
 
-	var rerr error
-	// Mirrors franz-go's own CommitRecords error handling: the client already
-	// retries retryable group errors, so any partition error here is fatal.
-	c.kgoClient.CommitOffsetsSync(ctx, commits, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
-		if err != nil {
-			rerr = err
-			return
+	// The commit is first addressed to the group WITHOUT a member identity —
+	// the generation stays at its default -1 and the member id empty — which
+	// is the form Kafka accepts while the group is EMPTY. Consumers here are
+	// transient (see ConsumeMessages), so the group is usually empty between
+	// polls and this succeeds no matter which process the call lands on.
+	// Committing through a live group session instead is what broke pooled
+	// deployments: consume on process A, commit on process B, and B had no
+	// member, so the coordinator answered UNKNOWN_MEMBER_ID.
+	req := buildOffsetCommitRequest(c.groupID, commits)
+	resp, err := req.RequestWith(ctx, c.kgoClient)
+	if err != nil {
+		return nil, fmt.Errorf("commit failed: %w", err)
+	}
+	if respErr, fenced := commitResponseError(resp); respErr != nil {
+		if !fenced {
+			return nil, respErr
 		}
-		for _, topic := range resp.Topics {
-			for _, partition := range topic.Partitions {
-				if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
-					rerr = fmt.Errorf("commit failed for topic %q partition %d: %w", topic.Topic, partition.Partition, err)
-					return
-				}
-			}
+		// The memberless form met the one rejection it can meet: the group has
+		// a live member right now (another process's consume_messages is
+		// mid-poll), and Kafka fences generation -1 commits from non-empty
+		// groups. Under a schedule whose runs overlap there may never be an
+		// empty instant to retry into — observed in production 2026-08-23,
+		// where every intake commit collided with the next run's poll and the
+		// group's offsets never advanced. So join for real and commit as a
+		// member of the current generation, which the coordinator always
+		// accepts.
+		slog.InfoContext(ctx,
+			"Memberless commit fenced by a live group member; committing via a transient member",
+			"group", c.groupID, "cause", respErr.Error())
+		if memberErr := c.commitAsMember(ctx, commits); memberErr != nil {
+			return nil, fmt.Errorf(
+				"%w — group %q had an active consumer, and the transient-member fallback then failed: %v",
+				respErr, c.groupID, memberErr)
 		}
-	})
-	if rerr != nil {
-		return nil, rerr
 	}
 
 	c.mu.Lock()
@@ -725,6 +784,116 @@ func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffs
 	c.mu.Unlock()
 
 	return result, nil
+}
+
+// memberJoinTimeout bounds how long commitAsMember waits for the coordinator
+// to admit its short-lived member. Rebalances with the live consumers this
+// fallback exists for complete in single-digit seconds; an unreachable
+// coordinator must fail the tool call, not hang it.
+const memberJoinTimeout = 30 * time.Second
+
+// buildOffsetCommitRequest addresses the planned commits to the group. The
+// zero identity it leaves in place (empty member id, generation -1) is the
+// memberless form; commitAsMember overwrites both before sending.
+func buildOffsetCommitRequest(group string, commits map[string]map[int32]kgo.EpochOffset) *kmsg.OffsetCommitRequest {
+	req := kmsg.NewPtrOffsetCommitRequest()
+	req.Group = group
+	for topic, partitions := range commits {
+		reqTopic := kmsg.NewOffsetCommitRequestTopic()
+		reqTopic.Topic = topic
+		for partition, oe := range partitions {
+			reqPartition := kmsg.NewOffsetCommitRequestTopicPartition()
+			reqPartition.Partition = partition
+			reqPartition.Offset = oe.Offset
+			reqPartition.LeaderEpoch = oe.Epoch
+			reqTopic.Partitions = append(reqTopic.Partitions, reqPartition)
+		}
+		req.Topics = append(req.Topics, reqTopic)
+	}
+	return req
+}
+
+// commitResponseError returns the first per-partition error in the response,
+// and whether that error is the coordinator fencing a stale/absent identity —
+// the rejection a memberless commit meets whenever the group has a live
+// member.
+func commitResponseError(resp *kmsg.OffsetCommitResponse) (error, bool) {
+	for _, topic := range resp.Topics {
+		for _, partition := range topic.Partitions {
+			if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
+				fenced := errors.Is(err, kerr.UnknownMemberID) ||
+					errors.Is(err, kerr.IllegalGeneration) ||
+					errors.Is(err, kerr.RebalanceInProgress)
+				return fmt.Errorf("commit failed for topic %q partition %d: %w",
+					topic.Topic, partition.Partition, err), fenced
+			}
+		}
+	}
+	return nil, false
+}
+
+// commitAsMember commits through a short-lived group MEMBER, for the moment a
+// memberless commit cannot land. Joining is always permitted, and a member of
+// the CURRENT generation may commit any partition of its subscribed topics —
+// assignment is a client-side convention, not a coordinator rule. The member
+// subscribes to exactly the topics being committed, polls until the join
+// completes, commits with its granted identity, and leaves on Close, handing
+// any partitions it briefly held straight back. The join does force a
+// rebalance on the live consumers it coexists with; their in-flight fetches
+// stay uncommitted either way, so at-least-once delivery is unaffected.
+func (c *Client) commitAsMember(ctx context.Context, commits map[string]map[int32]kgo.EpochOffset) error {
+	topics := make([]string, 0, len(commits))
+	for topic := range commits {
+		topics = append(topics, topic)
+	}
+	// DisableAutoCommit unconditionally — NOT inherited from consumerOpts,
+	// which omit it when KAFKA_AUTO_COMMIT=true. Whatever this member happens
+	// to fetch while joined must stay uncommitted: its only job is the
+	// explicit commit below, and an auto-commit here could advance the group
+	// past messages nobody processed.
+	opts := append(append([]kgo.Opt{}, c.consumerOpts...),
+		kgo.ConsumerGroup(c.groupID),
+		kgo.ConsumeTopics(topics...),
+		kgo.DisableAutoCommit(),
+	)
+	member, err := kgo.NewClient(opts...)
+	if err != nil {
+		return fmt.Errorf("creating the member client: %w", err)
+	}
+	defer member.Close()
+
+	// The join completes on the first poll that reaches the coordinator. Poll
+	// in short rounds until an identity is granted: a single long poll would
+	// sit blocked on an EMPTY topic long after the join finished.
+	joinCtx, cancel := context.WithTimeout(ctx, memberJoinTimeout)
+	defer cancel()
+	var memberID string
+	var generation int32
+	for {
+		pollCtx, pollCancel := context.WithTimeout(joinCtx, 2*time.Second)
+		member.PollFetches(pollCtx)
+		pollCancel()
+		memberID, generation = member.GroupMetadata()
+		if memberID != "" && generation >= 0 {
+			break
+		}
+		if joinCtx.Err() != nil {
+			return fmt.Errorf("joining group %q for the commit did not complete within %s: %v",
+				c.groupID, memberJoinTimeout, joinCtx.Err())
+		}
+	}
+
+	req := buildOffsetCommitRequest(c.groupID, commits)
+	req.MemberID = memberID
+	req.Generation = generation
+	resp, err := req.RequestWith(ctx, member)
+	if err != nil {
+		return fmt.Errorf("member commit failed: %w", err)
+	}
+	if respErr, _ := commitResponseError(resp); respErr != nil {
+		return respErr
+	}
+	return nil
 }
 
 // ListTopics retrieves a list of topic names from the Kafka cluster.
