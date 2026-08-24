@@ -851,3 +851,42 @@ func TestCommitWhileGroupHasLiveMember(t *testing.T) {
 	assert.Equal(t, messages[0].Offset+1, committed,
 		"the broker must record the commit at consumed offset + 1")
 }
+
+// TestCommitResponseErrorClassification pins the fencing set with no broker:
+// exactly UNKNOWN_MEMBER_ID, ILLEGAL_GENERATION and REBALANCE_IN_PROGRESS may
+// route a commit into the member-join fallback. Widening it would turn
+// authorization/validation failures into pointless joins and forced
+// rebalances; narrowing it would strand commits under group churn.
+func TestCommitResponseErrorClassification(t *testing.T) {
+	mk := func(code int16) *kmsg.OffsetCommitResponse {
+		r := kmsg.NewPtrOffsetCommitResponse()
+		topic := kmsg.NewOffsetCommitResponseTopic()
+		topic.Topic = "t"
+		p := kmsg.NewOffsetCommitResponseTopicPartition()
+		p.Partition = 0
+		p.ErrorCode = code
+		topic.Partitions = append(topic.Partitions, p)
+		r.Topics = append(r.Topics, topic)
+		return r
+	}
+
+	for _, tc := range []struct {
+		name   string
+		code   int16
+		fenced bool
+	}{
+		{"unknown member id fences", kerr.UnknownMemberID.Code, true},
+		{"illegal generation fences", kerr.IllegalGeneration.Code, true},
+		{"rebalance in progress fences", kerr.RebalanceInProgress.Code, true},
+		{"authorization failure does NOT fence", kerr.GroupAuthorizationFailed.Code, false},
+		{"offset metadata too large does NOT fence", kerr.OffsetMetadataTooLarge.Code, false},
+	} {
+		err, fenced := commitResponseError(mk(tc.code))
+		require.Error(t, err, tc.name)
+		assert.Equal(t, tc.fenced, fenced, tc.name)
+	}
+
+	err, fenced := commitResponseError(mk(0))
+	require.NoError(t, err, "a clean response carries no error")
+	assert.False(t, fenced)
+}
