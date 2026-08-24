@@ -516,9 +516,24 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// franz-go's safe autocommit only commits a poll once a later poll marks
 	// it clean, and this client never polls again — relying on Close would
 	// leave every batch uncommitted and redelivered (review 2026-08-24).
-	if c.autoCommit && len(consumedMessages) > 0 {
-		if err := consumer.CommitUncommittedOffsets(ctx); err != nil {
-			return nil, fmt.Errorf("auto-commit of this poll's offsets failed (messages stay uncommitted and will redeliver): %w", err)
+	//
+	// Auto-commit mode also publishes NO outstanding batch, on either
+	// outcome. The ledger exists to gate the manual commit_offsets tool,
+	// which auto-commit mode refuses to run — an entry here would refuse the
+	// NEXT consume while pointing at a tool that cannot clear it, a deadlock
+	// only discard_outstanding could break (second-eye review 2026-08-24).
+	// On success nothing is owed; on failure nothing was committed, so the
+	// messages redeliver on the next poll, which must not be blocked.
+	if c.autoCommit {
+		batch = outstandingBatch{}
+		if len(consumedMessages) > 0 {
+			if err := consumer.CommitUncommittedOffsets(ctx); err != nil {
+				// Precise, not promissory: a commit can partially succeed per
+				// partition or fail with the outcome unknown — whatever was NOT
+				// committed redelivers; whatever was is gone (at-most-once is
+				// the price of auto-commit mode).
+				return nil, fmt.Errorf("auto-commit of this poll's offsets failed (uncommitted messages will redeliver): %w", err)
+			}
 		}
 	}
 
@@ -892,12 +907,15 @@ func (c *Client) commitAsMember(ctx context.Context, commits map[string]map[int3
 	}
 	// The goodbye is BOUNDED: Close alone can block on a gone coordinator,
 	// and by this point the commit may already be durable — the caller must
-	// get its answer regardless of how the leave goes.
+	// get its answer regardless of how the leave goes. Close runs OFF the
+	// caller's path: after a timed-out leave it can block on the same dead
+	// coordinator with the client's own unbounded context (codex review
+	// 2026-08-24); the goroutine frees the resources whenever that resolves.
 	defer func() {
 		leaveCtx, leaveCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer leaveCancel()
 		_ = member.LeaveGroupContext(leaveCtx)
-		member.Close()
+		go member.Close()
 	}()
 
 	joinCtx, cancel := context.WithTimeout(ctx, memberJoinTimeout)
@@ -939,7 +957,10 @@ func (c *Client) commitAsMember(ctx context.Context, commits map[string]map[int3
 		req := buildOffsetCommitRequest(c.groupID, commits)
 		req.MemberID = memberID
 		req.Generation = generation
-		resp, err := req.RequestWith(ctx, member)
+		// joinCtx, not the caller's ctx: a request started near the deadline
+		// must not stretch the advertised bound with the client's own retry
+		// window (codex review 2026-08-24).
+		resp, err := req.RequestWith(joinCtx, member)
 		if err != nil {
 			return fmt.Errorf("member commit failed: %w", err)
 		}
@@ -951,9 +972,16 @@ func (c *Client) commitAsMember(ctx context.Context, commits map[string]map[int3
 			return respErr
 		}
 		// Fenced as a member: the group rebalanced between the metadata
-		// snapshot and the request. Retry — the next poll round completes the
-		// new generation and refreshes the identity.
+		// snapshot and the request. Pause before retrying — with records
+		// buffered, PollFetches returns immediately, and it is franz-go's
+		// BACKGROUND group manager that completes the rejoin; an unpaced loop
+		// would burn the whole bound re-sending the same stale identity
+		// (codex review 2026-08-24).
 		lastErr = respErr
+		select {
+		case <-joinCtx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 
