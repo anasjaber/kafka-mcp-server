@@ -190,6 +190,11 @@ type Client struct {
 	// groupID is the consumer group every transient consumer joins and every
 	// commit is addressed to.
 	groupID string
+	// autoCommit mirrors KAFKA_AUTO_COMMIT. A transient consumer polls exactly
+	// once, and franz-go's safe autocommit only commits a poll once a LATER
+	// poll marks it clean — so with autoCommit on, ConsumeMessages must commit
+	// its own poll explicitly before the client closes (review 2026-08-24).
+	autoCommit bool
 
 	// maxPollWait caps how long a poll waits when the topic has nothing new.
 	// Zero means wait for the caller's context, which is the wrong default for
@@ -405,6 +410,7 @@ func NewClient(cfg config.Config) (*Client, error) {
 		kgoClient:    cl,
 		consumerOpts: consumerOpts,
 		groupID:      consumerGroup(cfg),
+		autoCommit:   cfg.KafkaAutoCommit,
 		maxPollWait:  cfg.KafkaMaxPollWait(),
 	}, nil
 }
@@ -505,7 +511,16 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// With KAFKA_AUTO_COMMIT=false (the DEFAULT) nothing is committed here: the
 	// caller must process the messages and then call CommitOffsets, which is
 	// what makes at-least-once delivery possible.
-	// With KAFKA_AUTO_COMMIT=true kgo commits offsets on its own at poll time.
+	//
+	// With KAFKA_AUTO_COMMIT=true the commit is EXPLICIT and synchronous:
+	// franz-go's safe autocommit only commits a poll once a later poll marks
+	// it clean, and this client never polls again — relying on Close would
+	// leave every batch uncommitted and redelivered (review 2026-08-24).
+	if c.autoCommit && len(consumedMessages) > 0 {
+		if err := consumer.CommitUncommittedOffsets(ctx); err != nil {
+			return nil, fmt.Errorf("auto-commit of this poll's offsets failed (messages stay uncommitted and will redeliver): %w", err)
+		}
+	}
 
 	return consumedMessages, nil
 }
@@ -725,6 +740,14 @@ func planCommit(outstanding outstandingBatch, offsets []TopicPartitionOffset) (m
 // The returned CommitResult reports what was sent to Kafka and what was held
 // back; see planCommit. A successful commit clears the outstanding batch,
 // which is what releases consume_messages to fetch the next one.
+//
+// KNOWN LIMITS of the gap ledger (review 2026-08-24): it is process-local —
+// a commit landing on a different pooled process than its consume has no
+// batch to check against — and any successful commit clears the whole
+// ledger, partial commits included. Both are safe under this server's tool
+// contract (ONE commit, of exactly the offsets one consume returned, after
+// the whole batch was processed) and unsafe outside it; a shared or
+// generation-tagged ledger is the upgrade path if that contract loosens.
 func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffset) (*CommitResult, error) {
 	if len(offsets) == 0 {
 		return nil, fmt.Errorf("no offsets provided to commit")
@@ -774,7 +797,7 @@ func (c *Client) CommitOffsets(ctx context.Context, offsets []TopicPartitionOffs
 			"group", c.groupID, "cause", respErr.Error())
 		if memberErr := c.commitAsMember(ctx, commits); memberErr != nil {
 			return nil, fmt.Errorf(
-				"%w — group %q had an active consumer, and the transient-member fallback then failed: %v",
+				"%w — group %q had an active consumer, and the transient-member fallback then failed: %w",
 				respErr, c.groupID, memberErr)
 		}
 	}
@@ -837,10 +860,17 @@ func commitResponseError(resp *kmsg.OffsetCommitResponse) (error, bool) {
 // the CURRENT generation may commit any partition of its subscribed topics —
 // assignment is a client-side convention, not a coordinator rule. The member
 // subscribes to exactly the topics being committed, polls until the join
-// completes, commits with its granted identity, and leaves on Close, handing
-// any partitions it briefly held straight back. The join does force a
-// rebalance on the live consumers it coexists with; their in-flight fetches
-// stay uncommitted either way, so at-least-once delivery is unaffected.
+// completes, commits with its granted identity, and leaves, handing any
+// partitions it briefly held straight back. The join does force a rebalance
+// on the live consumers it coexists with; their in-flight fetches stay
+// uncommitted either way, so at-least-once delivery is unaffected.
+//
+// The commit RETRIES on fencing within the same bound: GroupMetadata
+// publishes an identity at JoinGroup, before SyncGroup settles, and any
+// join/leave re-fences a snapshotted generation — a single-shot commit would
+// fail through the very fallback that exists for group churn (review
+// 2026-08-24, three independent lanes agreed). The next poll round re-enters
+// the rebalance and refreshes the identity.
 func (c *Client) commitAsMember(ctx context.Context, commits map[string]map[int32]kgo.EpochOffset) error {
 	topics := make([]string, 0, len(commits))
 	for topic := range commits {
@@ -860,40 +890,71 @@ func (c *Client) commitAsMember(ctx context.Context, commits map[string]map[int3
 	if err != nil {
 		return fmt.Errorf("creating the member client: %w", err)
 	}
-	defer member.Close()
+	// The goodbye is BOUNDED: Close alone can block on a gone coordinator,
+	// and by this point the commit may already be durable — the caller must
+	// get its answer regardless of how the leave goes.
+	defer func() {
+		leaveCtx, leaveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer leaveCancel()
+		_ = member.LeaveGroupContext(leaveCtx)
+		member.Close()
+	}()
 
-	// The join completes on the first poll that reaches the coordinator. Poll
-	// in short rounds until an identity is granted: a single long poll would
-	// sit blocked on an EMPTY topic long after the join finished.
 	joinCtx, cancel := context.WithTimeout(ctx, memberJoinTimeout)
 	defer cancel()
-	var memberID string
-	var generation int32
+	// The last real failure seen — a fenced commit response, or a fetch error
+	// like an authorization refusal — reported alongside the deadline so a
+	// timeout is diagnosable instead of generic.
+	var lastErr error
 	for {
-		pollCtx, pollCancel := context.WithTimeout(joinCtx, 2*time.Second)
-		member.PollFetches(pollCtx)
-		pollCancel()
-		memberID, generation = member.GroupMetadata()
-		if memberID != "" && generation >= 0 {
-			break
-		}
 		if joinCtx.Err() != nil {
-			return fmt.Errorf("joining group %q for the commit did not complete within %s: %v",
+			if lastErr != nil {
+				return fmt.Errorf("committing as a member of group %q did not settle within %s: %w (last error: %v)",
+					c.groupID, memberJoinTimeout, joinCtx.Err(), lastErr)
+			}
+			return fmt.Errorf("joining group %q for the commit did not complete within %s: %w",
 				c.groupID, memberJoinTimeout, joinCtx.Err())
 		}
-	}
+		// Poll in short rounds: the join completes on a poll, a rebalance is
+		// re-entered by a poll, and a single long poll would sit blocked on an
+		// EMPTY topic long after either finished. Fetched records are discarded
+		// uncommitted — the next real consumer re-fetches them.
+		pollCtx, pollCancel := context.WithTimeout(joinCtx, 2*time.Second)
+		fetches := member.PollFetches(pollCtx)
+		pollCancel()
+		// Real fetch errors (authorization, unknown topic) must not masquerade
+		// as a join timeout; our own short round expiring is the normal
+		// empty-topic case.
+		fetches.EachError(func(t string, p int32, err error) {
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				lastErr = fmt.Errorf("fetch error on topic %q partition %d: %w", t, p, err)
+			}
+		})
 
-	req := buildOffsetCommitRequest(c.groupID, commits)
-	req.MemberID = memberID
-	req.Generation = generation
-	resp, err := req.RequestWith(ctx, member)
-	if err != nil {
-		return fmt.Errorf("member commit failed: %w", err)
+		memberID, generation := member.GroupMetadata()
+		if memberID == "" || generation < 0 {
+			continue // not joined yet — the next round re-polls
+		}
+
+		req := buildOffsetCommitRequest(c.groupID, commits)
+		req.MemberID = memberID
+		req.Generation = generation
+		resp, err := req.RequestWith(ctx, member)
+		if err != nil {
+			return fmt.Errorf("member commit failed: %w", err)
+		}
+		respErr, fenced := commitResponseError(resp)
+		if respErr == nil {
+			return nil
+		}
+		if !fenced {
+			return respErr
+		}
+		// Fenced as a member: the group rebalanced between the metadata
+		// snapshot and the request. Retry — the next poll round completes the
+		// new generation and refreshes the identity.
+		lastErr = respErr
 	}
-	if respErr, _ := commitResponseError(resp); respErr != nil {
-		return respErr
-	}
-	return nil
 }
 
 // ListTopics retrieves a list of topic names from the Kafka cluster.
