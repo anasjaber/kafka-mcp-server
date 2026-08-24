@@ -516,9 +516,20 @@ func (c *Client) ConsumeMessages(ctx context.Context, topics []string, maxMessag
 	// franz-go's safe autocommit only commits a poll once a later poll marks
 	// it clean, and this client never polls again — relying on Close would
 	// leave every batch uncommitted and redelivered (review 2026-08-24).
-	if c.autoCommit && len(consumedMessages) > 0 {
-		if err := consumer.CommitUncommittedOffsets(ctx); err != nil {
-			return nil, fmt.Errorf("auto-commit of this poll's offsets failed (messages stay uncommitted and will redeliver): %w", err)
+	//
+	// Auto-commit mode also publishes NO outstanding batch, on either
+	// outcome. The ledger exists to gate the manual commit_offsets tool,
+	// which auto-commit mode refuses to run — an entry here would refuse the
+	// NEXT consume while pointing at a tool that cannot clear it, a deadlock
+	// only discard_outstanding could break (second-eye review 2026-08-24).
+	// On success nothing is owed; on failure nothing was committed, so the
+	// messages redeliver on the next poll, which must not be blocked.
+	if c.autoCommit {
+		batch = outstandingBatch{}
+		if len(consumedMessages) > 0 {
+			if err := consumer.CommitUncommittedOffsets(ctx); err != nil {
+				return nil, fmt.Errorf("auto-commit of this poll's offsets failed (messages stay uncommitted and will redeliver): %w", err)
+			}
 		}
 	}
 

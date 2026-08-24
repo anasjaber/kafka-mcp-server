@@ -890,3 +890,48 @@ func TestCommitResponseErrorClassification(t *testing.T) {
 	require.NoError(t, err, "a clean response carries no error")
 	assert.False(t, fenced)
 }
+
+// TestAutoCommit_RoundTrip pins KAFKA_AUTO_COMMIT=true end to end: a transient
+// client's ONLY poll must be committed before it closes (franz-go's safe
+// autocommit promotes a poll only on a LATER poll, so relying on Close left
+// every batch uncommitted — review 2026-08-24), and NO outstanding batch may
+// be published: the ledger gates commit_offsets, which auto-commit mode
+// refuses to run, so an entry would deadlock the next consume.
+func TestAutoCommit_RoundTrip(t *testing.T) {
+	if testKafkaContainer == nil {
+		t.Skip("Skipping test: Kafka container not available")
+	}
+	require.NotEmpty(t, testKafkaBrokers, "Kafka brokers should be set by TestMain")
+
+	cfg := getTestConfig()
+	cfg.KafkaConsumerGroup = "test-autocommit-group"
+	cfg.KafkaAutoCommit = true
+
+	client, err := NewClient(cfg)
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx := context.Background()
+	topic := "test-autocommit-roundtrip"
+	createTestTopic(t, client, topic)
+	require.NoError(t, client.ProduceMessage(ctx, topic, []byte("k1"), []byte("first")))
+	require.NoError(t, client.ProduceMessage(ctx, topic, []byte("k2"), []byte("second")))
+	time.Sleep(2 * time.Second)
+
+	first, err := client.ConsumeMessages(ctx, []string{topic}, 1, false)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	assert.Equal(t, "first", first[0].Value)
+
+	// The poll's offset must be on the broker BEFORE any later poll exists.
+	committed := fetchCommittedOffset(t, client, cfg.KafkaConsumerGroup, first[0].Topic, first[0].Partition)
+	assert.Equal(t, first[0].Offset+1, committed,
+		"auto-commit must commit the transient client's only poll")
+
+	// And the next consume must NOT be refused by a ledger entry.
+	second, err := client.ConsumeMessages(ctx, []string{topic}, 1, false)
+	require.NoError(t, err, "auto-commit mode must not publish an outstanding batch")
+	require.Len(t, second, 1)
+	assert.Equal(t, "second", second[0].Value)
+	assert.Greater(t, second[0].Offset, first[0].Offset)
+}
